@@ -68,7 +68,8 @@ stockfish:
   threads: 1
   hash_mb: 64
   num_workers: null                   # auto: min(cpu_count, 8) parallel Stockfish processes
-  analyst_nodes: 150000               # MultiPV scores ALL legal moves in 1 shared search (~20x faster)
+  analyst_nodes: 150000               # MultiPV RL training budget (all legal moves in 1 shared search)
+  eval_analyst_nodes: 50000           # dedicated per-move node budget for eval ACPL
   analyst_time: null                  # used only if analyst_nodes is null
   opponent_nodes: 10000
   opponent_time: 0.05

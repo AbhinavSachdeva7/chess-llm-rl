@@ -351,7 +351,18 @@ def test_kev_exact_expected_rl_loss_and_batch_scoring():
     loss.backward()
     assert not stats["zero_var"]
     assert stats["kl"] > 0.0
+    assert "expected_reward" in stats
     assert logits.grad[0].item() < 0.0 < logits.grad[2].item()
+
+    # Zero-variance + beta=0 + entropy_coef=0 must still keep grad graph and allow backward().
+    logits_zv = torch.tensor([0.2, -0.2], requires_grad=True)
+    loss_zv, stats_zv = compute_exact_expected_rl_loss(
+        logits_zv, torch.tensor([0.5, 0.5]), ref_probs=None, beta=0.0, entropy_coef=0.0
+    )
+    assert stats_zv["zero_var"] is True
+    assert loss_zv.requires_grad
+    loss_zv.backward()
+    assert torch.allclose(logits_zv.grad, torch.zeros_like(logits_zv))
 
     # Verify length-sorted batched scoring preserves original order
     class DummyModel:
@@ -403,5 +414,8 @@ def test_live_reward_strategic_e4_better_than_a4():
 
         moves = m.play_batch([b1, b2], nodes=5000)
         assert len(moves) == 2 and moves[0] in b1.legal_moves and moves[1] in b2.legal_moves
+
+        pair_res = m.score_moves_batch([(b1.fen(), "e2e4"), (b1.fen(), "a2a4")], cache=PositionAnalysisCache(), nodes=20000)
+        assert pair_res[(b1.fen(), "e2e4")] > pair_res[(b1.fen(), "a2a4")]
     finally:
         m.close()

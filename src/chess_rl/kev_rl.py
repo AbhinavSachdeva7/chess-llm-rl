@@ -105,14 +105,14 @@ def compute_exact_expected_rl_loss(
     std = var_reward.clamp_min(0.0).sqrt()
     zero_var = std.item() < 1e-8
     if zero_var:
-        pg = logits.new_zeros(())
+        pg = logits.sum() * 0.0
     else:
         norm_rewards = (rewards - exp_reward) / (std + 1e-8)
         # Differentiating -sum(pi * norm_r) equals exact policy gradient -sum(pi * A * grad log pi).
         pg = -(probs * norm_rewards).sum()
 
     entropy = -(probs * log_probs).sum()
-    kl = logits.new_zeros(())
+    kl = logits.sum() * 0.0
     if ref_probs is not None and beta > 0:
         if ref_probs.shape != logits.shape:
             raise ValueError("Reference probabilities must have one value per legal move")
@@ -121,8 +121,9 @@ def compute_exact_expected_rl_loss(
 
     loss = pg + beta * kl - entropy_coef * entropy
     return loss, {
-        "loss": loss.item(), "pg_loss": pg.item(), "kl": kl.item(), "entropy": entropy.item(),
-        "reward_mean": exp_reward.item(), "reward_std": std.item(), "zero_var": zero_var,
+        "loss": loss.item(), "expected_reward": exp_reward.item(), "kl": kl.item(),
+        "entropy": entropy.item(), "reward_mean": exp_reward.item(),
+        "reward_std": std.item(), "zero_var": zero_var,
     }
 
 
@@ -635,6 +636,12 @@ def train_kev_main(
 
         Checkpoint(str(resume_from)).warm_start(model, policy.meta)
     if kev.get("gradient_checkpointing", False):
+        # Frozen base + PEFT LoRA requires input grad hooks when gradient checkpointing is enabled:
+        # https://huggingface.co/docs/peft/main/en/developer_guides/troubleshooting#gradient-checkpointing
+        if hasattr(model.lm, "config"):
+            model.lm.config.use_cache = False
+        if hasattr(model.lm, "enable_input_require_grads"):
+            model.lm.enable_input_require_grads()
         model.lm.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     lr = float(kev.get("learning_rate", 2e-5))
     optimizer = torch.optim.AdamW([

@@ -496,6 +496,61 @@ class StockfishManager:
 
         return results
 
+    def score_moves_batch(
+        self,
+        fen_uci_pairs: Sequence[Tuple[str, str]],
+        cache: Optional[PositionAnalysisCache] = None,
+        nodes: Optional[int] = 50_000,
+        time_limit: Optional[float] = None,
+    ) -> Dict[Tuple[str, str], float]:
+        """Evaluate specific `(fen, uci)` moves in parallel with full per-move node budgets."""
+        from .rewards import evaluate_move_delta
+
+        unique_pairs: List[Tuple[str, str]] = []
+        seen: set[Tuple[str, str]] = set()
+        for pair in fen_uci_pairs:
+            if pair not in seen:
+                seen.add(pair)
+                unique_pairs.append(pair)
+        if not unique_pairs:
+            return {}
+
+        if len(unique_pairs) == 1 or self.num_workers <= 1:
+            eng = self._ensure_analyst()
+            return {
+                (fen, uci): evaluate_move_delta(
+                    chess.Move.from_uci(uci), chess.Board(fen), eng,
+                    cache=cache, nodes=nodes, time_limit=time_limit,
+                )
+                for fen, uci in unique_pairs
+            }
+
+        pool_engines = self._ensure_analyst_pool(len(unique_pairs))
+        # Group by FEN onto the same worker so pre-move cache hits stay hot.
+        fen_order: Dict[str, int] = {}
+        buckets: List[List[Tuple[str, str]]] = [[] for _ in pool_engines]
+        for fen, uci in unique_pairs:
+            if fen not in fen_order:
+                fen_order[fen] = len(fen_order)
+            buckets[fen_order[fen] % len(pool_engines)].append((fen, uci))
+
+        def _run_bucket(eng: chess.engine.SimpleEngine, bucket: List[Tuple[str, str]]):
+            out = []
+            for fen, uci in bucket:
+                delta = evaluate_move_delta(
+                    chess.Move.from_uci(uci), chess.Board(fen), eng,
+                    cache=cache, nodes=nodes, time_limit=time_limit,
+                )
+                out.append(((fen, uci), delta))
+            return out
+
+        results: Dict[Tuple[str, str], float] = {}
+        ex = self._ensure_executor()
+        for batch_res in ex.map(_run_bucket, pool_engines, buckets):
+            for key, delta in batch_res:
+                results[key] = delta
+        return results
+
     def analyze(
         self,
         board: chess.Board,
@@ -512,6 +567,7 @@ class StockfishManager:
 
     def close(self) -> None:
         """Quit all opponent and analyst Stockfish subprocesses cleanly."""
+        atexit.unregister(self.close)
         if self._executor is not None:
             self._executor.shutdown(wait=False)
             self._executor = None

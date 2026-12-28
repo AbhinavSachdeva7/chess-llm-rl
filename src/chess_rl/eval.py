@@ -208,6 +208,7 @@ class LLMChessAgent:
         decisions: list[AgentDecision] = []
         for idx, board in enumerate(boards):
             gen_ids = out[idx][prompt_len:]
+            has_eos = eos_id is not None and bool((gen_ids == int(eos_id)).any().item())
             if pad_id is not None:
                 non_pad = (gen_ids != pad_id).nonzero(as_tuple=True)[0]
                 n_gen = int(non_pad[-1].item()) + 1 if len(non_pad) > 0 else 0
@@ -221,9 +222,7 @@ class LLMChessAgent:
             if close_idx != -1:
                 raw = raw[: close_idx + len("</move>")]
 
-            hit_stop = close_idx != -1 or (
-                eos_id is not None and n_gen > 0 and int(gen_ids[n_gen - 1].item()) == int(eos_id)
-            )
+            hit_stop = (close_idx != -1) or has_eos
             truncated = (n_gen >= self.max_new_tokens) and not hit_stop
 
             fmt_ok = reward_format(raw, require_think=req_think, board=board) > 0
@@ -320,7 +319,7 @@ def evaluate_complete_games(
     max_plies: int = 160,
     opponent_nodes: Optional[int] = 10_000,
     opponent_time: Optional[float] = 0.05,
-    analyst_nodes: Optional[int] = 150_000,
+    analyst_nodes: Optional[int] = 50_000,
     analyst_time: Optional[float] = None,
     compute_acpl: bool = True,
     cache: Optional[PositionAnalysisCache] = None,
@@ -454,16 +453,16 @@ def evaluate_complete_games(
 
             tier_finished.extend(slots)
 
-        # Batch-score all legal moves played in this tier across parallel MultiPV Stockfish workers.
-        mpv_map: dict[str, dict[str, float]] = {}
+        # Batch-score exact played (fen, uci) moves in parallel with dedicated per-move node budget.
+        pair_deltas: dict[tuple[str, str], float] = {}
         fallback_analyst = None
         if compute_acpl:
-            all_fens = [fen for s in tier_finished for fen, _ in s["legal_moves_log"]]
-            if all_fens and hasattr(stockfish, "score_all_moves_batch"):
-                mpv_map = stockfish.score_all_moves_batch(
-                    all_fens, cache=cache, nodes=analyst_nodes, time_limit=analyst_time
+            all_pairs = [pair for s in tier_finished for pair in s["legal_moves_log"]]
+            if all_pairs and hasattr(stockfish, "score_moves_batch"):
+                pair_deltas = stockfish.score_moves_batch(
+                    all_pairs, cache=cache, nodes=analyst_nodes, time_limit=analyst_time
                 )
-            elif all_fens:
+            elif all_pairs:
                 fallback_analyst = stockfish.get_analyst()
 
         for s in tier_finished:
@@ -471,9 +470,8 @@ def evaluate_complete_games(
             game_cpls: list[float] = []
             if compute_acpl:
                 for fen, uci in s["legal_moves_log"]:
-                    fen_deltas = mpv_map.get(fen)
-                    if fen_deltas is not None and uci in fen_deltas:
-                        delta = fen_deltas[uci]
+                    if (fen, uci) in pair_deltas:
+                        delta = pair_deltas[(fen, uci)]
                     else:
                         bd = chess.Board(fen)
                         delta = evaluate_move_delta(

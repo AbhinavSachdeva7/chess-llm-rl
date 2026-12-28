@@ -27,9 +27,13 @@ def mock_stockfish():
         import chess
         return {fen: {mv.uci(): 0.0 for mv in chess.Board(fen).legal_moves} for fen in fens}
 
+    def _score_moves(pairs, cache=None, nodes=None, time_limit=None):
+        return {pair: 0.0 for pair in pairs}
+
     m.play.side_effect = _play
     m.play_batch.side_effect = _play_batch
     m.score_all_moves_batch.side_effect = _score_all
+    m.score_moves_batch.side_effect = _score_moves
     m.get_analyst.return_value = MagicMock()
     m.analyst_engine = m.get_analyst.return_value
     return m
