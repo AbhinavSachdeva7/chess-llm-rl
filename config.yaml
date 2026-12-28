@@ -5,9 +5,12 @@ kev:
   model_name: jaredpalmer/kev-9b      # swap to jaredpalmer/kev-4b if VRAM tight
   max_state: 1024
   max_branch: 2048
-  num_generations: 8                  # moves sampled per position (0 extra forward passes)
-  batch_size: 4
-  gradient_accumulation_steps: 4
+  num_generations: 8                  # used only if use_exact_expected_loss is false
+  use_exact_expected_loss: true       # zero-variance exact policy gradient over all K legal moves
+  collection_batch_size: 16           # games played in parallel per GPU forward pass
+  batch_size: 8
+  eval_batch_size: 32                 # no-grad batch size for ref_probs
+  gradient_accumulation_steps: 2
   learning_rate: 2.0e-5
   head_learning_rate: 5.0e-5
   beta: 0.02                          # analytical KL penalty to frozen initial Kev
@@ -58,13 +61,14 @@ grpo:
   mask_truncated_completions: true
   use_vllm: false                     # set true for Qwen3 with vLLM Standby
   gpu_memory_utilization: 0.70
-  collection_batch_size: 8
+  collection_batch_size: 16
 
 stockfish:
   path: ./stockfish/stockfish
   threads: 1
   hash_mb: 64
-  analyst_nodes: 50000                # fixed-node search = repeatable & 5-10x faster than 0.1s time
+  num_workers: null                   # auto: min(cpu_count, 8) parallel Stockfish processes
+  analyst_nodes: 150000               # MultiPV scores ALL legal moves in 1 shared search (~20x faster)
   analyst_time: null                  # used only if analyst_nodes is null
   opponent_nodes: 10000
   opponent_time: 0.05

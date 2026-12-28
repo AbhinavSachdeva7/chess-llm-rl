@@ -116,9 +116,21 @@ def collect_game_experience(
             env.reset()
 
         while any(not env.is_game_over() for env in envs):
-            for env in envs:
-                if not env.is_game_over() and not env.is_llm_turn():
-                    env.apply_stockfish_move()
+            sf_envs = [env for env in envs if not env.is_game_over() and not env.is_llm_turn()]
+            if sf_envs:
+                if hasattr(stockfish, "play_batch"):
+                    sf_cfg = cfg.get("stockfish", {})
+                    sf_moves = stockfish.play_batch(
+                        [e.board for e in sf_envs],
+                        time_limit=sf_cfg.get("opponent_time", 0.05),
+                        nodes=sf_cfg.get("opponent_nodes"),
+                    )
+                    for env, mv in zip(sf_envs, sf_moves, strict=True):
+                        env.pgn_san.append(env.board.san(mv))
+                        env.board.push(mv)
+                else:
+                    for env in sf_envs:
+                        env.apply_stockfish_move()
 
             llm_idx = [i for i, env in enumerate(envs) if not env.is_game_over() and env.is_llm_turn()]
             if not llm_idx:
@@ -200,6 +212,11 @@ def make_chess_reward_func(
             raise ValueError(
                 f"GRPO reward callback expected matching 'fen' column: "
                 f"got {None if fens is None else len(fens)} fens for {len(completions)} completions."
+            )
+        # Pre-score all unique FENs in parallel MultiPV so compute_reward hits cache.
+        if hasattr(stockfish, "score_all_moves_batch"):
+            stockfish.score_all_moves_batch(
+                fens, cache=cache, nodes=analyst_nodes or 150_000, time_limit=analyst_time
             )
         rewards = []
         for i, comp in enumerate(completions):
@@ -372,6 +389,11 @@ def main(config_path: str | dict, resume_from: Optional[str] = None) -> dict:
         with open(config_path, "r", encoding="utf-8") as f:
             cfg = yaml.safe_load(f)
 
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+
     seed = int(cfg["training"]["seed"])
     random.seed(seed)
     torch.manual_seed(seed)
@@ -418,6 +440,7 @@ def main(config_path: str | dict, resume_from: Optional[str] = None) -> dict:
         threads=int(sf_cfg.get("threads", 1)),
         hash_mb=int(sf_cfg.get("hash_mb", 64)),
         seed=seed,
+        num_workers=sf_cfg.get("num_workers"),
     )
     analysis_cache = PositionAnalysisCache()
 

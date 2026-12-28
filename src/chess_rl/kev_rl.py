@@ -2,13 +2,13 @@
 from __future__ import annotations
 
 import argparse
-import os
-import random
-import time
 from collections import Counter
 from dataclasses import replace
+import os
 from pathlib import Path
-from typing import TYPE_CHECKING
+import random
+import time
+from typing import TYPE_CHECKING, Sequence
 
 from .checkpoint import (
     CheckpointMetadata,
@@ -25,6 +25,24 @@ if TYPE_CHECKING:
     from .curriculum import Curriculum
     from .env import GameMetrics
     from .stockfish import PositionAnalysisCache, StockfishManager
+
+
+def _enable_cuda_fast_math() -> None:
+    import torch
+
+    if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.set_float32_matmul_precision("high")
+
+
+def _length_bucketed_batches(records: list[dict], batch_size: int, shuffle: bool = True) -> list[list[dict]]:
+    """Group records by encoded token length to minimize right-padding FLOPs."""
+    ordered = sorted(records, key=lambda r: len(r["enc"]["ids"]))
+    batches = [ordered[i : i + batch_size] for i in range(0, len(ordered), batch_size)]
+    if shuffle:
+        random.shuffle(batches)
+    return batches
 
 
 def compute_discrete_grpo_loss(
@@ -64,6 +82,50 @@ def compute_discrete_grpo_loss(
     }
 
 
+def compute_exact_expected_rl_loss(
+    logits: torch.Tensor,
+    all_rewards: torch.Tensor,
+    ref_probs: torch.Tensor | None = None,
+    beta: float = 0.02,
+    entropy_coef: float = 0.0,
+) -> tuple[torch.Tensor, dict]:
+    """Zero-variance exact expected-reward RL loss over all K legal moves plus exact KL."""
+    import torch
+
+    if logits.ndim != 1 or all_rewards.ndim != 1 or logits.shape != all_rewards.shape or not logits.numel():
+        raise ValueError("Expected matching 1D logits and all_rewards [K]")
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
+    log_probs = logits.log_softmax(dim=0)
+    probs = log_probs.exp()
+    rewards = all_rewards.detach().to(log_probs)
+
+    exp_reward = (probs.detach() * rewards).sum()
+    var_reward = (probs.detach() * (rewards - exp_reward).pow(2)).sum()
+    std = var_reward.clamp_min(0.0).sqrt()
+    zero_var = std.item() < 1e-8
+    if zero_var:
+        pg = logits.new_zeros(())
+    else:
+        norm_rewards = (rewards - exp_reward) / (std + 1e-8)
+        # Differentiating -sum(pi * norm_r) equals exact policy gradient -sum(pi * A * grad log pi).
+        pg = -(probs * norm_rewards).sum()
+
+    entropy = -(probs * log_probs).sum()
+    kl = logits.new_zeros(())
+    if ref_probs is not None and beta > 0:
+        if ref_probs.shape != logits.shape:
+            raise ValueError("Reference probabilities must have one value per legal move")
+        ref_log = ref_probs.detach().to(log_probs).clamp_min(torch.finfo(log_probs.dtype).tiny).log()
+        kl = (probs * (log_probs - ref_log)).sum()
+
+    loss = pg + beta * kl - entropy_coef * entropy
+    return loss, {
+        "loss": loss.item(), "pg_loss": pg.item(), "kl": kl.item(), "entropy": entropy.item(),
+        "reward_mean": exp_reward.item(), "reward_std": std.item(), "zero_var": zero_var,
+    }
+
+
 class KevPolicyWrapper:
     def __init__(self, tok, model, max_state: int = 1024, max_branch: int = 2048):
         self.tok = tok
@@ -78,42 +140,103 @@ class KevPolicyWrapper:
             self.tok, record, max_state=self.max_state, max_branch=self.max_branch
         )
 
-    def score_position(
-        self, board: chess.Board, pgn_san: list[str], arm: str, llm_color: bool
-    ) -> tuple[list[str], torch.Tensor, dict]:
+    def _is_cuda(self) -> bool:
+        try:
+            return next(self.model.parameters()).is_cuda
+        except StopIteration:
+            return False
+
+    def score_positions_batch(
+        self,
+        boards: Sequence[chess.Board],
+        pgn_sans: Sequence[list[str]],
+        arm: str,
+        llm_colors: Sequence[bool],
+        records_out: list[dict] | None = None,
+    ) -> list[tuple[list[str], torch.Tensor, dict]]:
+        """Score a wave of boards in one length-sorted batched prefill pass."""
         import torch
         from .prompts import build_kev_record
 
+        if not boards:
+            return []
         start = time.perf_counter()
-        record = build_kev_record(board, pgn_san, arm, llm_color, self.pgn_max_tokens)
-        options = record["questions"][0]["options"]
-        if not options:
-            raise ValueError("Position has no legal moves")
-        with torch.no_grad():
-            probs = self.model.probs(self.encode(record))[0].float().cpu()
-        if probs.shape != (len(options),):
-            raise ValueError("Kev did not score every legal move")
-        return options, probs, {
-            "entropy": torch.special.entr(probs).sum().item(),
-            "top1_prob": probs.max().item(),
-            "latency_s": time.perf_counter() - start,
-        }
+        recs = [
+            build_kev_record(bd, pgn, arm, col, self.pgn_max_tokens)
+            for bd, pgn, col in zip(boards, pgn_sans, llm_colors, strict=True)
+        ]
+        if records_out is not None:
+            records_out.extend(recs)
+        encs = [self.encode(r) for r in recs]
+
+        # Sort by sequence length to eliminate right-padding waste across the wave.
+        order = sorted(range(len(encs)), key=lambda i: len(encs[i]["ids"]))
+        sorted_encs = [encs[i] for i in order]
+        cuda = self._is_cuda()
+
+        self.model.eval()
+        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=cuda):
+            sorted_logits = self.model.forward_batch(sorted_encs)
+
+        elapsed_each = (time.perf_counter() - start) / len(boards)
+        out: list[tuple[list[str], torch.Tensor, dict] | None] = [None] * len(boards)
+        for orig_idx, (logits,) in zip(order, sorted_logits, strict=True):
+            options = recs[orig_idx]["questions"][0]["options"]
+            if not options:
+                raise ValueError("Position has no legal moves")
+            probs = logits.float().softmax(0).cpu()
+            if probs.shape != (len(options),):
+                raise ValueError("Kev did not score every legal move")
+            out[orig_idx] = (
+                options,
+                probs,
+                {
+                    "entropy": torch.special.entr(probs).sum().item(),
+                    "top1_prob": probs.max().item(),
+                    "latency_s": elapsed_each,
+                },
+            )
+        return [item for item in out if item is not None]
+
+    def score_position(
+        self, board: chess.Board, pgn_san: list[str], arm: str, llm_color: bool
+    ) -> tuple[list[str], torch.Tensor, dict]:
+        return self.score_positions_batch([board], [pgn_san], arm, [llm_color])[0]
+
+    def select_moves_batch(
+        self,
+        boards: Sequence[chess.Board],
+        pgn_sans: Sequence[list[str]],
+        arm: str,
+        llm_colors: Sequence[bool],
+        greedy: bool = True,
+        temperature: float = 1.0,
+        records_out: list[dict] | None = None,
+    ) -> list[tuple[chess.Move, torch.Tensor, dict]]:
+        """Select moves for a batch of active games in one GPU forward pass."""
+        import torch
+
+        scored = self.score_positions_batch(boards, pgn_sans, arm, llm_colors, records_out=records_out)
+        chosen = []
+        for board, (options, probs, meta) in zip(boards, scored, strict=True):
+            if greedy:
+                index = probs.argmax()
+            else:
+                if temperature <= 0:
+                    raise ValueError("Sampling temperature must be positive")
+                weights = (probs.clamp_min(1e-12).log() / temperature).softmax(0)
+                index = torch.multinomial(weights, 1)
+            chosen.append((board.parse_san(options[index.item()]), probs, meta))
+        return chosen
 
     def select_move(
         self, board: chess.Board, pgn_san: list[str], arm: str, llm_color: bool,
         greedy: bool = True, temperature: float = 1.0,
     ) -> tuple[chess.Move, dict]:
-        import torch
-
-        options, probs, meta = self.score_position(board, pgn_san, arm, llm_color)
-        if greedy:
-            index = probs.argmax()
-        else:
-            if temperature <= 0:
-                raise ValueError("Sampling temperature must be positive")
-            weights = (probs.log() / temperature).softmax(0)
-            index = torch.multinomial(weights, 1)
-        return board.parse_san(options[index.item()]), meta
+        mv, _, meta = self.select_moves_batch(
+            [board], [pgn_san], arm, [llm_color], greedy=greedy, temperature=temperature
+        )[0]
+        return mv, meta
 
     def capture_ref_state(self) -> dict:
         """Copy trainable parameters only. Keep both snapshots off the GPU."""
@@ -138,10 +261,18 @@ def load_kev_policy(
     max_state: int = 1024,
     max_branch: int = 2048,
 ) -> KevPolicyWrapper:
+    import importlib.util
+    import logging
     import torch
     from kev.checkpoint import Checkpoint, LoadOptions
 
+    _enable_cuda_fast_math()
     device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    if str(device).startswith("cuda") and importlib.util.find_spec("fla") is None:
+        logging.getLogger(__name__).warning(
+            "flash-linear-attention ('fla') not installed; Qwen3.5 Gated DeltaNet will fall back "
+            "to slow PyTorch loops (~6-8x slower). Install flash-linear-attention + causal-conv1d."
+        )
     ck = Checkpoint(model_name)
     tok, model = ck.load(device, LoadOptions(dtype=torch.bfloat16, merge=not trainable))
     if trainable:
@@ -163,31 +294,75 @@ def collect_kev_experience(
     policy: KevPolicyWrapper, stockfish: StockfishManager, cfg: dict,
     n_games: int, curriculum: Curriculum,
 ) -> tuple[list[dict], list[GameMetrics], list[str]]:
+    """Play n_games in parallel waves using batched Kev forward passes + parallel Stockfish."""
     from .env import ChessEnvironment
-    from .prompts import build_kev_record
 
     stockfish.set_opponent_elo(curriculum.elo)
-    env = ChessEnvironment(cfg, stockfish)
-    temperature = float(cfg["kev"].get("collection_temperature", 1.0))
+    kev_cfg = cfg["kev"]
+    sf_cfg = cfg.get("stockfish", {})
+    temperature = float(kev_cfg.get("collection_temperature", 1.0))
+    wave_size = max(1, int(kev_cfg.get("collection_batch_size", 16)))
     policy.pgn_max_tokens = cfg.get("game", {}).get("pgn_max_tokens")
     policy.model.eval()
-    records, metrics, results = [], [], []
-    for _ in range(n_games):
-        env.reset()
-        while not env.is_game_over():
-            if not env.is_llm_turn():
-                env.apply_stockfish_move()
+
+    records: list[dict] = []
+    all_metrics: list[GameMetrics] = []
+    all_results: list[str] = []
+
+    remaining = n_games
+    while remaining > 0:
+        count = min(wave_size, remaining)
+        envs = [ChessEnvironment(cfg, stockfish) for _ in range(count)]
+        for env in envs:
+            env.reset()
+
+        while any(not env.is_game_over() for env in envs):
+            # 1) Advance all Stockfish turns in parallel across the worker pool.
+            sf_envs = [env for env in envs if not env.is_game_over() and not env.is_llm_turn()]
+            if sf_envs:
+                if hasattr(stockfish, "play_batch"):
+                    sf_moves = stockfish.play_batch(
+                        [e.board for e in sf_envs],
+                        time_limit=sf_cfg.get("opponent_time", 0.05),
+                        nodes=sf_cfg.get("opponent_nodes"),
+                    )
+                    for env, mv in zip(sf_envs, sf_moves, strict=True):
+                        env.pgn_san.append(env.board.san(mv))
+                        env.board.push(mv)
+                else:
+                    for env in sf_envs:
+                        env.apply_stockfish_move()
+
+            # 2) Score all active Kev turns in one batched GPU forward pass.
+            kev_envs = [env for env in envs if not env.is_game_over() and env.is_llm_turn()]
+            if not kev_envs:
                 continue
-            args = (env.board, env.pgn_san, env.arm, env.llm_color)
-            move, meta = policy.select_move(*args, greedy=temperature == 0, temperature=temperature)
-            record = build_kev_record(*args, policy.pgn_max_tokens)
-            records.append({"fen": env.board.fen(), "record": record})
-            env.metrics.turn_latencies_s.append(meta["latency_s"])
-            if not env.apply_decision_move(move):
-                raise RuntimeError(f"Kev selected an illegal move: {move}")
-        metrics.append(env.metrics)
-        results.append(env.get_result())
-    return records, metrics, results
+
+            wave_recs: list[dict] = []
+            chosen = policy.select_moves_batch(
+                [e.board for e in kev_envs],
+                [e.pgn_san for e in kev_envs],
+                arm=kev_envs[0].arm,
+                llm_colors=[e.llm_color for e in kev_envs],
+                greedy=(temperature == 0),
+                temperature=temperature,
+                records_out=wave_recs,
+            )
+            for env, rec, (move, probs, meta) in zip(kev_envs, wave_recs, chosen, strict=True):
+                records.append({
+                    "fen": env.board.fen(),
+                    "record": rec,
+                    "collect_probs": probs,
+                })
+                env.metrics.turn_latencies_s.append(meta["latency_s"])
+                if not env.apply_decision_move(move):
+                    raise RuntimeError(f"Kev selected an illegal move: {move}")
+
+        all_metrics.extend(env.metrics for env in envs)
+        all_results.extend(env.get_result() for env in envs)
+        remaining -= count
+
+    return records, all_metrics, all_results
 
 
 def _save_kev_checkpoint(
@@ -228,17 +403,20 @@ def train_kev_iteration(
     stockfish: StockfishManager, analysis_cache: PositionAnalysisCache, cfg: dict,
     curriculum: Curriculum, state: dict, wb,
 ) -> bool:
-    """Collect games, then update once per accumulation group, including the short tail."""
+    """Collect parallel game waves, batch-score moves via MultiPV Stockfish, then run GPU updates."""
     import chess
     import torch
-    from .rewards import compute_move_reward
+    from .rewards import compute_move_reward, reward_optimal
 
+    _enable_cuda_fast_math()
     kev, training, sf = cfg["kev"], cfg["training"], cfg.get("stockfish", {})
-    batch_size = int(kev.get("batch_size", 1))
-    accumulation = int(kev.get("gradient_accumulation_steps", 1))
+    batch_size = int(kev.get("batch_size", 8))
+    eval_batch_size = max(batch_size, int(kev.get("eval_batch_size", 32)))
+    accumulation = int(kev.get("gradient_accumulation_steps", 2))
     generations = int(kev.get("num_generations", 8))
     beta = float(kev.get("beta", 0.02))
     entropy_coef = float(kev.get("entropy_coef", 0.0))
+    use_exact = bool(kev.get("use_exact_expected_loss", True))
     every = int(training.get("checkpoint_every", 1))
     start = state.get("games_seen", 0)
     n_games = int(training["games_per_iteration"])
@@ -249,15 +427,28 @@ def train_kev_iteration(
         raise ValueError("Batch size, accumulation, generations and checkpoint interval must be positive")
     if beta > 0 and ref_state is None:
         raise ValueError("A frozen reference snapshot is required when beta > 0")
+
+    t_iter = time.perf_counter()
     records, metrics, results = collect_kev_experience(policy, stockfish, cfg, n_games, curriculum)
     if not records:
         return False
+    t_collect = time.perf_counter() - t_iter
 
-    random.shuffle(records)
+    # Pre-score all unique FENs across the parallel MultiPV Stockfish pool BEFORE GPU backprop.
+    t_sf0 = time.perf_counter()
+    multipv_map: dict[str, dict[str, float]] = {}
+    if hasattr(stockfish, "score_all_moves_batch"):
+        multipv_map = stockfish.score_all_moves_batch(
+            [row["fen"] for row in records],
+            cache=analysis_cache,
+            nodes=sf.get("analyst_nodes", 150_000),
+            time_limit=sf.get("analyst_time"),
+        )
+    t_sf = time.perf_counter() - t_sf0
+
     model = policy.model
     params = list(model.trainable_parameters())
     cuda = params[0].is_cuda
-    batches = [records[i:i + batch_size] for i in range(0, len(records), batch_size)]
     for row in records:
         row["enc"] = policy.encode(row["record"])
 
@@ -265,22 +456,32 @@ def train_kev_iteration(
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=cuda):
             return model.forward_batch([row["enc"] for row in batch])
 
+    # Compute frozen reference probabilities at large eval_batch_size (or reuse collection on step 0).
     if beta > 0:
-        live = policy.capture_ref_state()
-        try:
-            with torch.no_grad():
-                policy.restore_state(ref_state)
-                for batch in batches:
-                    for row, (logits,) in zip(batch, forward(batch), strict=True):
-                        row["ref"] = logits.float().softmax(0).cpu()
-        finally:
-            policy.restore_state(live)
-        del live
+        if state.get("global_step", 0) == 0 and all("collect_probs" in r for r in records):
+            for row in records:
+                row["ref"] = row["collect_probs"]
+        else:
+            ref_batches = _length_bucketed_batches(records, eval_batch_size, shuffle=False)
+            live = policy.capture_ref_state()
+            try:
+                model.eval()
+                with torch.inference_mode():
+                    policy.restore_state(ref_state)
+                    for batch in ref_batches:
+                        for row, (logits,) in zip(batch, forward(batch), strict=True):
+                            row["ref"] = logits.float().softmax(0).cpu()
+            finally:
+                policy.restore_state(live)
+            del live
 
-    analyst = stockfish.get_analyst()
-    reward_cache = {}
+    batches = _length_bucketed_batches(records, batch_size, shuffle=True)
+    analyst = None if multipv_map else stockfish.get_analyst()
+    reward_cache: dict[tuple[str, str], float] = {}
     totals = Counter()
     steps = 0
+
+    t_gpu0 = time.perf_counter()
     model.train()
     try:
         # Kev's PointerHead applies temperature calibration only in eval mode; match ref logits.
@@ -290,7 +491,7 @@ def train_kev_iteration(
             if isinstance(module, torch.nn.Dropout):
                 module.eval()
         for offset in range(0, len(batches), accumulation):
-            group = batches[offset:offset + accumulation]
+            group = batches[offset : offset + accumulation]
             size = sum(map(len, group))
             optimizer.zero_grad(set_to_none=True)
             for batch in group:
@@ -300,33 +501,58 @@ def train_kev_iteration(
                     options = row["record"]["questions"][0]["options"]
                     if logits.shape != (len(options),):
                         raise ValueError("Kev logits do not match the legal options")
-                    samples = torch.multinomial(logits.detach().float().softmax(0), generations,
-                                                replacement=True)
-                    rewards = []
-                    for index in samples.tolist():
-                        move = board.parse_san(options[index])
-                        key = (row["fen"], move.uci())
-                        if key not in reward_cache:
-                            reward_cache[key], _ = compute_move_reward(
-                                move, board, analyst, cache=analysis_cache,
-                                nodes=sf.get("analyst_nodes"), time_limit=sf.get("analyst_time"),
-                            )
-                        rewards.append(reward_cache[key])
-                    loss, stats = compute_discrete_grpo_loss(
-                        logits, samples, torch.tensor(rewards, device=logits.device),
-                        row.get("ref"), beta, entropy_coef,
-                    )
+
+                    fen_deltas = multipv_map.get(row["fen"])
+                    if use_exact and fen_deltas is not None:
+                        all_rewards = []
+                        for san in options:
+                            uci = board.parse_san(san).uci()
+                            delta = fen_deltas.get(uci, -10.0)
+                            all_rewards.append(delta + reward_optimal(delta))
+                        loss, stats = compute_exact_expected_rl_loss(
+                            logits,
+                            torch.tensor(all_rewards, device=logits.device, dtype=torch.float32),
+                            row.get("ref"),
+                            beta,
+                            entropy_coef,
+                        )
+                    else:
+                        samples = torch.multinomial(
+                            logits.detach().float().softmax(0), generations, replacement=True
+                        )
+                        rewards = []
+                        for index in samples.tolist():
+                            move = board.parse_san(options[index])
+                            uci = move.uci()
+                            if fen_deltas is not None and uci in fen_deltas:
+                                delta = fen_deltas[uci]
+                                rewards.append(delta + reward_optimal(delta))
+                            else:
+                                key = (row["fen"], uci)
+                                if key not in reward_cache:
+                                    reward_cache[key], _ = compute_move_reward(
+                                        move, board, analyst, cache=analysis_cache,
+                                        nodes=sf.get("analyst_nodes"), time_limit=sf.get("analyst_time"),
+                                    )
+                                rewards.append(reward_cache[key])
+                        loss, stats = compute_discrete_grpo_loss(
+                            logits, samples, torch.tensor(rewards, device=logits.device),
+                            row.get("ref"), beta, entropy_coef,
+                        )
                     losses.append(loss)
                     totals.update(stats)
                 (torch.stack(losses).sum() / size).backward()
-            torch.nn.utils.clip_grad_norm_(params, float(kev.get("max_grad_norm", 1.0)),
-                                           error_if_nonfinite=True)
+            torch.nn.utils.clip_grad_norm_(
+                params, float(kev.get("max_grad_norm", 1.0)), error_if_nonfinite=True
+            )
             optimizer.step()
             if scheduler is not None:
                 scheduler.step()
             steps += 1
     finally:
         model.eval()
+    t_gpu = time.perf_counter() - t_gpu0
+    t_total = time.perf_counter() - t_iter
 
     state["games_seen"] = start + len(results)
     state["global_step"] = state.get("global_step", 0) + steps
@@ -341,11 +567,19 @@ def train_kev_iteration(
     if wb is not None:
         wb.log({
             **{f"kev/{k}": v / len(records) for k, v in totals.items()},
-            "progress/games_seen": state["games_seen"], "progress/global_step": state["global_step"],
-            "curriculum/elo": elo, "curriculum/win_rate": win_rate,
+            "progress/games_seen": state["games_seen"],
+            "progress/global_step": state["global_step"],
+            "curriculum/elo": elo,
+            "curriculum/win_rate": win_rate,
             "game/legality": sum(m.legal for m in metrics) / len(records),
-            "game/wins": results.count("win"), "game/draws": results.count("draw"),
-            "game/losses": results.count("loss"), "stockfish/unique_moves": len(reward_cache),
+            "game/wins": results.count("win"),
+            "game/draws": results.count("draw"),
+            "game/losses": results.count("loss"),
+            "perf/collect_s": t_collect,
+            "perf/stockfish_s": t_sf,
+            "perf/gpu_update_s": t_gpu,
+            "perf/games_per_hr": (len(results) / max(1e-6, t_total)) * 3600.0,
+            "stockfish/unique_fens": len(multipv_map),
         })
     return True
 
@@ -361,6 +595,7 @@ def train_kev_main(
     from .curriculum import Curriculum
     from .stockfish import PositionAnalysisCache, StockfishManager, difficulty_label
 
+    _enable_cuda_fast_math()
     if cfg is None:
         if isinstance(config_path, dict):
             cfg = config_path
@@ -418,8 +653,12 @@ def train_kev_main(
         "last_checkpoint": str(resume_from) if resume_from else None,
     }
     sf = cfg.get("stockfish", {})
-    stockfish = StockfishManager(path=sf.get("path"), threads=sf.get("threads", 1),
-                                 hash_mb=sf.get("hash_mb", 64))
+    stockfish = StockfishManager(
+        path=sf.get("path"),
+        threads=sf.get("threads", 1),
+        hash_mb=sf.get("hash_mb", 64),
+        num_workers=sf.get("num_workers"),
+    )
     wb = None
     try:
         tracking = cfg.get("wandb", {})
