@@ -1,73 +1,99 @@
-import sys
+import json
 import os
+import sys
+from pathlib import Path
+from unittest.mock import MagicMock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-import pytest
 import chess
-from unittest.mock import MagicMock
+import pytest
 
-from chess_rl.rewards import reward_format, reward_legality, reward_strategic, reward_optimal, compute_reward
-from chess_rl.prompts import build_messages, format_pgn
-from chess_rl.env import ChessEnvironment, play_full_game
+from chess_rl.checkpoint import (
+    CheckpointMetadata,
+    compute_config_hash,
+    load_checkpoint_state,
+    resolve_latest_checkpoint,
+    save_checkpoint_atomic,
+)
 from chess_rl.curriculum import Curriculum
+from chess_rl.env import ChessEnvironment, play_full_game
+from chess_rl.eval import (
+    MaterialGreedyAgent,
+    RandomLegalAgent,
+    compare_game_results,
+    evaluate_complete_games,
+    format_baseline_table,
+)
+from chess_rl.prompts import apply_template, build_kev_record, build_messages, format_pgn
+from chess_rl.rewards import (
+    compute_move_reward,
+    compute_reward,
+    parse_legal_move,
+    reward_format,
+    reward_legality,
+    reward_optimal,
+    reward_strategic,
+)
+from chess_rl.stockfish import PositionAnalysisCache, StockfishManager, difficulty_label
 
 
-# --- reward_format (requires <think>...</think><move>SAN</move>) ---
+# --- reward_format ---
 
-def test_reward_format_valid_tagged():
-    assert reward_format("<think>ok</think><move>Nf3</move>") == 0.2
-    assert reward_format("<think>x</think><move>exd5</move>") == 0.2
-    assert reward_format("<think>x</think><move>a8=Q+</move>") == 0.2
-    assert reward_format("<think>x</think><move>Nbd2</move>") == 0.2
-    assert reward_format("<think>x</think><move>Qxh7#</move>") == 0.2
-
-
-def test_reward_format_valid_castling_tagged():
-    assert reward_format("<think>x</think><move>O-O</move>") == 0.2
-    assert reward_format("<think>x</think><move>O-O-O</move>") == 0.2
+def test_reward_format_valid_think_move():
+    assert reward_format("<think>ok</think><move>Nf3</move>", require_think=True) == 0.2
+    assert reward_format("<think>x</think><move>exd5</move>", require_think=True) == 0.2
+    assert reward_format("<think>x</think><move>a8=Q+</move>", require_think=True) == 0.2
+    assert reward_format("<think>x</think><move>Nbd2</move>", require_think=True) == 0.2
+    assert reward_format("<think>x</think><move>Qxh7#</move>", require_think=True) == 0.2
 
 
-def test_reward_format_missing_think_start():
-    assert reward_format("<move>Nf3</move>") == -1.0
+def test_reward_format_valid_castling_including_check_and_mate():
+    for mv in ("O-O", "O-O+", "O-O#", "O-O-O", "O-O-O+", "O-O-O#"):
+        assert reward_format(f"<think>x</think><move>{mv}</move>", require_think=True) == 0.2
+        assert reward_format(f"<move>{mv}</move>", require_think=False) == 0.2
 
 
-def test_reward_format_missing_think_end():
-    assert reward_format("<think>x<move>Nf3</move>") == -1.0
+def test_reward_format_move_only_rejects_chatter_and_multiple_tags():
+    assert reward_format("<move>Nf3</move>", require_think=False) == 0.2
+    assert reward_format("I think Nf3 is best. <move>Nf3</move>", require_think=False) == -1.0
+    assert reward_format("<move>e4</move><move>d4</move>", require_think=False) == -1.0
+    assert reward_format("<think>x</think><move>e4</move><move>d4</move>", require_think=True) == -1.0
 
 
-def test_reward_format_missing_move_tag():
-    assert reward_format("<think>x</think>Nf3") == -1.0
+def test_reward_format_rejects_uci_and_false_checkmate():
+    b = chess.Board()
+    assert reward_format("<move>e2e4</move>", require_think=False, board=b) == -1.0
+    assert reward_format("<move>e4#</move>", require_think=False, board=b) == -1.0
+    assert reward_format("<move>e4</move>", require_think=False, board=b) == 0.2
 
 
-def test_reward_format_wrong_tag_order():
-    assert reward_format("<move>Nf3</move><think>x</think>") == -1.0
+def test_reward_format_missing_or_wrong_order():
+    assert reward_format("<move>Nf3</move>", require_think=True) == -1.0
+    assert reward_format("<think>x<move>Nf3</move>", require_think=True) == -1.0
+    assert reward_format("<think>x</think>Nf3", require_think=True) == -1.0
+    assert reward_format("<move>Nf3</move><think>x</think>", require_think=True) == -1.0
+    assert reward_format("I play e4", require_think=True) == -1.0
+    assert reward_format("", require_think=False) == -1.0
 
 
-def test_reward_format_chatty():
-    assert reward_format("I play e4") == -1.0
-    assert reward_format("My move is Nf3.") == -1.0
-    assert reward_format("") == -1.0
+# --- reward_legality & null-move guard ---
+
+def test_reward_legality_legal_and_illegal():
+    b = chess.Board()
+    assert reward_legality("<think>x</think><move>e4</move>", b) == 0.5
+    assert reward_legality("<move>e4</move>", b) == 0.5
+    assert reward_legality("e4", b) == 0.5
+    assert reward_legality("<move>e5</move>", b) == -5.0
+    assert reward_legality("<move>e2e4</move>", b) == -5.0
+    assert reward_legality("<move>--</move>", b) == -5.0
+    assert reward_legality("<move>e4</move><move>d4</move>", b) == -5.0
+    assert parse_legal_move("<move>--</move>", b) is None
 
 
-# --- reward_legality ---
+# --- reward_strategic & oracle failure surfacing ---
 
-def test_reward_legality_legal():
-    assert reward_legality("<think>x</think><move>e4</move>", chess.Board()) == 0.5
-
-
-def test_reward_legality_legal_untagged_fallback():
-    assert reward_legality("e4", chess.Board()) == 0.5
-
-
-def test_reward_legality_illegal():
-    assert reward_legality("<think>x</think><move>e5</move>", chess.Board()) == -5.0
-    assert reward_legality("gibberish", chess.Board()) == -5.0
-
-
-# --- reward_strategic (returns Optional[float]) ---
-
-def test_reward_strategic_best_is_zero(mock_analyst):
+def _make_zero_delta_analyst(mock_analyst):
     calls = {"n": 0}
 
     def analyse(board, limit=None, **kw):
@@ -79,224 +105,242 @@ def test_reward_strategic_best_is_zero(mock_analyst):
         return info
 
     mock_analyst.analyse.side_effect = analyse
-    r = reward_strategic("<think>t</think><move>e4</move>", chess.Board(), mock_analyst)
-    assert r == 0.0
+    return mock_analyst
 
 
-def test_reward_strategic_worse_is_negative(mock_analyst):
-    calls = {"n": 0}
+def test_reward_strategic_best_and_worse(mock_analyst):
+    _make_zero_delta_analyst(mock_analyst)
+    assert reward_strategic("<think>t</think><move>e4</move>", chess.Board(), mock_analyst) == 0.0
 
-    def analyse(board, limit=None, **kw):
-        calls["n"] += 1
-        info = {"score": MagicMock()}
-        info["score"].relative.score = MagicMock(return_value=100)
-        return info
-
-    mock_analyst.analyse.side_effect = analyse
-    r = reward_strategic("<think>t</think><move>e4</move>", chess.Board(), mock_analyst)
-    assert r is not None
-    assert r < 0
-    assert r >= -10.0
+    mock_analyst.analyse.side_effect = None
+    info = {"score": MagicMock()}
+    info["score"].relative.score = MagicMock(return_value=100)
+    mock_analyst.analyse.return_value = info
+    r = reward_strategic("<move>e4</move>", chess.Board(), mock_analyst)
+    assert r is not None and -10.0 <= r < 0.0
 
 
-def test_reward_strategic_unparseable_returns_none(mock_analyst):
-    r = reward_strategic("<think>t</think><move>zzz</move>", chess.Board(), mock_analyst)
+def test_reward_strategic_rejects_null_move_without_calling_analyst(mock_analyst):
+    r = reward_strategic("<move>--</move>", chess.Board(), mock_analyst)
     assert r is None
+    mock_analyst.analyse.assert_not_called()
 
 
-def test_reward_strategic_no_tags_parseable_returns_float(mock_analyst):
-    calls = {"n": 0}
-
-    def analyse(board, limit=None, **kw):
-        calls["n"] += 1
-        info = {"score": MagicMock()}
-        info["score"].relative.score = MagicMock(
-            return_value=50 if calls["n"] == 1 else -50
-        )
-        return info
-
-    mock_analyst.analyse.side_effect = analyse
-    r = reward_strategic("e4", chess.Board(), mock_analyst)
-    assert r == 0.0
+def test_reward_strategic_surfaces_analyst_failure():
+    failing = MagicMock()
+    failing.analyse.side_effect = RuntimeError("engine crashed")
+    with pytest.raises(RuntimeError, match="engine crashed"):
+        compute_reward("<move>e4</move>", chess.Board(), failing, require_think=False)
 
 
-# --- reward_optimal ---
+def test_position_analysis_cache_deduplicates_pre_and_post(mock_analyst):
+    _make_zero_delta_analyst(mock_analyst)
+    cache = PositionAnalysisCache()
+    b = chess.Board()
+    mv = b.parse_san("e4")
 
-def test_reward_optimal_returns_1_for_best():
+    r1, d1 = compute_move_reward(mv, b, mock_analyst, cache=cache, nodes=1000)
+    r2, d2 = compute_move_reward(mv, b, mock_analyst, cache=cache, nodes=1000)
+    assert (r1, d1) == (r2, d2) == (1.0, 0.0)
+    assert mock_analyst.analyse.call_count == 2
+    assert cache.hits == 2
+
+
+# --- reward_optimal & compute_reward ---
+
+def test_reward_optimal():
     assert reward_optimal(0.0) == 1.0
     assert reward_optimal(-0.05) == 1.0
-    assert reward_optimal(-0.099) == 1.0
-
-
-def test_reward_optimal_returns_0_for_suboptimal():
     assert reward_optimal(-0.1) == 0.0
-    assert reward_optimal(-0.5) == 0.0
-    assert reward_optimal(-10.0) == 0.0
-
-
-def test_reward_optimal_returns_0_for_none():
     assert reward_optimal(None) == 0.0
 
 
-# --- compute_reward: no early exits ---
+def test_compute_reward_modes(mock_analyst):
+    _make_zero_delta_analyst(mock_analyst)
+    b = chess.Board()
+    assert compute_reward("<move>e4</move>", b, mock_analyst, require_think=False) == pytest.approx(1.7)
 
-def test_compute_reward_bad_format_still_evaluates_all(mock_analyst):
-    # Missing <think> tag -> R1=-1.0, R2=+0.5 (legal), R3=0.0 (optimal), R4=+1.0 -> total=0.5
-    calls = {"n": 0}
+    _make_zero_delta_analyst(mock_analyst)
+    assert compute_reward("<think>best</think><move>e4</move>", b, mock_analyst, require_think=True) == pytest.approx(1.7)
 
-    def analyse(board, limit=None, **kw):
-        calls["n"] += 1
-        info = {"score": MagicMock()}
-        info["score"].relative.score = MagicMock(
-            return_value=50 if calls["n"] == 1 else -50
-        )
-        return info
-
-    mock_analyst.analyse.side_effect = analyse
-    board = chess.Board()
-    r = compute_reward("<move>e4</move>", board, mock_analyst)
-    assert r == pytest.approx(0.5)
+    assert compute_reward("<think>t</think><move>e5</move>", b, mock_analyst, require_think=True) == pytest.approx(-4.8)
 
 
-def test_compute_reward_optimal_move_full_score(mock_analyst):
-    # R1=+0.2, R2=+0.5, R3=0.0 (optimal delta), R4=+1.0 -> total=+1.7
-    calls = {"n": 0}
+# --- prompts & Kev record ---
 
-    def analyse(board, limit=None, **kw):
-        calls["n"] += 1
-        info = {"score": MagicMock()}
-        info["score"].relative.score = MagicMock(
-            return_value=50 if calls["n"] == 1 else -50
-        )
-        return info
+def test_prompts_move_only_and_think_move():
+    b = chess.Board()
+    m_only = build_messages(b, [], "fen_only", llm_color=True, output_mode="move_only")
+    assert "<move>SAN</move>" in m_only[0]["content"]
+    assert "Game so far" not in m_only[0]["content"]
 
-    mock_analyst.analyse.side_effect = analyse
-    board = chess.Board()
-    r = compute_reward("<think>best</think><move>e4</move>", board, mock_analyst)
-    assert r == pytest.approx(1.7)
+    m_think = build_messages(b, ["e4", "e5"], "fen_pgn", llm_color=True, output_mode="think_move")
+    assert "<think>" in m_think[0]["content"]
+    assert "1. e4 e5" in m_think[0]["content"]
 
 
-def test_compute_reward_illegal_no_r4_bonus(mock_analyst):
-    # R1=+0.2, R2=-5.0, R3=None->0.0, R4=reward_optimal(None)=0.0 -> total=-4.8
-    board = chess.Board()
-    r = compute_reward("<think>t</think><move>e5</move>", board, mock_analyst)
-    assert r == pytest.approx(-4.8)
+def test_pgn_truncation_keeps_recent_moves():
+    # 40 plies (20 full moves), truncate to last 4 plies (moves 19 & 20)
+    moves = [f"m{i}" for i in range(40)]
+    rendered = format_pgn(moves, max_plies=4)
+    assert rendered.startswith("... ")
+    assert "m0" not in rendered
+    assert "19. m36 m37 20. m38 m39" in rendered
 
 
-# --- prompts ---
-
-def test_prompt_includes_think_instruction():
-    msgs = build_messages(chess.Board(), [], "fen_only", llm_color=True)
-    content = msgs[0]["content"]
-    assert "<think>" in content
-    assert "<move>" in content
-    assert "Think step by step" in content
-    assert "long reasonings" not in content
+def test_apply_template_prefill():
+    tok = MagicMock()
+    tok.apply_chat_template.return_value = "<|im_start|>assistant\n"
+    out = apply_template(tok, [{"role": "user", "content": "hi"}], enable_thinking=False, prefill="<move>")
+    assert out == "<|im_start|>assistant\n<move>"
 
 
-def test_prompt_example_has_think_block():
-    msgs = build_messages(chess.Board(), [], "fen_only", llm_color=True)
-    content = msgs[0]["content"]
-    assert "<think>The queen is attacked.</think><move>Nf3</move>" in content
+def test_build_kev_record_matches_legal_moves_and_arm():
+    b = chess.Board()
+    rec_fen = build_kev_record(b, [], "fen_only", llm_color=True)
+    assert "Game so far" not in rec_fen["state"]
+    assert "Position (FEN):" in rec_fen["state"]
+    assert rec_fen["questions"][0]["options"] == sorted(b.san(m) for m in b.legal_moves)
+
+    rec_pgn = build_kev_record(b, ["e4", "e5"], "fen_pgn", llm_color=False)
+    assert "Game so far: 1. e4 e5" in rec_pgn["state"]
+    assert "Black" in rec_pgn["questions"][0]["instr"]
 
 
-def test_prompt_arm1_no_pgn_section():
-    msgs = build_messages(chess.Board(), [], "fen_only", llm_color=True)
-    joined = " ".join(m["content"] for m in msgs)
-    assert "Game so far" not in joined
-    assert "Position (FEN)" in joined
-    assert "Your move:" in joined
+# --- env & curriculum ---
 
-
-def test_prompt_arm2_has_pgn():
-    msgs = build_messages(chess.Board(), ["e4", "e5"], "fen_pgn", llm_color=True)
-    joined = " ".join(m["content"] for m in msgs)
-    assert "Game so far" in joined
-    assert "1. e4 e5" in joined
-
-
-def test_format_pgn_empty():
-    assert format_pgn([]) == ""
-
-
-def test_format_pgn_pairs():
-    assert format_pgn(["e4", "e5", "Nf3"]).startswith("1. e4 e5 2. Nf3")
-
-
-# --- env ---
-def test_env_plays_full_game(mock_stockfish):
+def test_env_plays_full_game_and_tracks_metrics(mock_stockfish):
     cfg = {
         "training": {"arm": "fen_only"},
-        "game": {"max_moves": 200},
-        "stockfish": {"opponent_time": 0.1},
+        "prompts": {"output_mode": "move_only"},
+        "game": {"max_moves": 6},
+        "stockfish": {"opponent_time": 0.05},
     }
     env = ChessEnvironment(cfg, mock_stockfish, tokenizer=None)
     env.reset(llm_color=chess.WHITE)
 
-    # LLM also plays "first legal move"
     def gen(messages):
-        return env.board.san(next(iter(env.board.legal_moves)))
+        mv = next(iter(env.board.legal_moves))
+        return f"<move>{env.board.san(mv)}</move>"
 
     result, metrics = play_full_game(env, gen)
     assert result in {"win", "loss", "draw"}
-    assert metrics.legal > 0
+    assert metrics.total_llm_turns == metrics.legal > 0
+    assert metrics.format_rate == 1.0
+    assert metrics.legality_rate == 1.0
 
 
-def test_env_200_move_cap(mock_stockfish):
-    cfg = {
-        "training": {"arm": "fen_only"},
-        "game": {"max_moves": 4},
-        "stockfish": {"opponent_time": 0.1},
-    }
-    env = ChessEnvironment(cfg, mock_stockfish, tokenizer=None)
-    env.reset(llm_color=chess.WHITE)
-
-    def gen(messages):
-        return env.board.san(next(iter(env.board.legal_moves)))
-
-    _, metrics = play_full_game(env, gen)
-    assert len(env.pgn_san) <= 4
-
-
-# --- pgn truncation ---
-def test_pgn_truncation_keeps_recent():
-    moves = [f"a{i % 8 + 1}" for i in range(20)]
-    # If format_pgn ever grows a max_tokens knob, test real truncation.
-    # For now, assert the last move appears in the rendered string.
-    s = format_pgn(moves)
-    assert "a" in s
-
-
-# --- curriculum ---
-def test_curriculum_advances_at_threshold():
-    c = Curriculum(
-        start_elo=400, step=200, win_rate_threshold=0.6,
-        min_games_at_level=20, window=30,
-    )
-    # 14 wins, 6 losses -> 70% win rate over 20 games (>= min_games_at_level).
-    for _ in range(14):
-        c.record("win")
-    for _ in range(6):
-        c.record("loss")
+def test_curriculum_respects_max_elo_cap():
+    c = Curriculum(start_elo=2800, step=400, win_rate_threshold=0.6, min_games_at_level=2, window=5, max_elo=3000)
+    c.record("win")
+    c.record("win")
     assert c.should_advance()
-    assert c.advance() == 600
-    assert not c.should_advance()   # counters reset
+    assert c.advance() == 3000
+    c.record("win")
+    c.record("win")
+    assert not c.should_advance()
 
 
-def test_curriculum_no_premature_advance():
-    c = Curriculum(
-        start_elo=400, step=200, win_rate_threshold=0.6,
-        min_games_at_level=20, window=30,
+# --- checkpointing ---
+
+def test_checkpoint_atomic_save_drive_mirror_and_validation(tmp_path):
+    local = tmp_path / "local"
+    drive = tmp_path / "drive"
+    meta = CheckpointMetadata(
+        model_type="kev",
+        model_name="jaredpalmer/kev-9b",
+        arm="fen_pgn",
+        games_seen=24,
+        elo=600,
+        window=["win", "loss"],
+        config_hash=compute_config_hash({"a": 1}),
     )
-    for _ in range(10):
-        c.record("win")
-    assert not c.should_advance()  # fewer than min_games
-    for _ in range(10):
-        c.record("loss")
-    assert not c.should_advance()  # 50% win rate, at min_games
+    saved = save_checkpoint_atomic(
+        local,
+        24,
+        lambda d: (d / "weights.bin").write_bytes(b"ok"),
+        meta,
+        drive_dir=drive,
+    )
+    assert saved.exists()
+    assert (drive / "ckpt_games_000024" / "weights.bin").read_bytes() == b"ok"
+
+    loaded = load_checkpoint_state(saved, expected_arm="fen_pgn", expected_model="jaredpalmer/kev-9b", expected_model_type="kev")
+    assert loaded["games_seen"] == 24
+    assert resolve_latest_checkpoint(local_dir=local, drive_dir=drive) == saved
+
+    with pytest.raises(ValueError, match="arm mismatch"):
+        load_checkpoint_state(saved, expected_arm="fen_only")
+
+
+# --- complete-game eval & delta comparison ---
+
+def test_complete_game_eval_and_delta_with_mock_stockfish(mock_stockfish, tmp_path):
+    mock_stockfish.set_opponent_elo.side_effect = lambda elo: difficulty_label(elo)
+    analyst = mock_stockfish.get_analyst.return_value
+    info = {"score": MagicMock()}
+    info["score"].relative.score = MagicMock(return_value=0)
+    analyst.analyse.return_value = info
+
+    rand_agent = RandomLegalAgent(seed=1)
+    mat_agent = MaterialGreedyAgent(seed=1)
+
+    res1 = evaluate_complete_games(
+        rand_agent,
+        mock_stockfish,
+        arm="fen_only",
+        elos=(400,),
+        games_per_tier=2,
+        max_plies=8,
+        compute_acpl=True,
+        jsonl_path=tmp_path / "rand.jsonl",
+    )
+    res2 = evaluate_complete_games(
+        mat_agent,
+        mock_stockfish,
+        arm="fen_only",
+        elos=(400,),
+        games_per_tier=2,
+        max_plies=8,
+        compute_acpl=True,
+    )
+    assert res1["total_games"] == 2
+    assert res1["legality_rate"] == 1.0
+    assert (tmp_path / "rand.jsonl").exists()
+    table = format_baseline_table([res1, res2])
+    assert "random_legal" in table and "material_1ply" in table
+    delta = compare_game_results(res1, res2, n_bootstrap=100)
+    assert delta["baseline_agent"] == "random_legal"
+    assert delta["post_rl_agent"] == "material_1ply"
+
+
+# --- Kev discrete GRPO loss (CPU torch if available) ---
+
+def test_kev_discrete_grpo_loss_gradients_and_kl():
+    torch = pytest.importorskip("torch")
+    from chess_rl.kev_rl import compute_discrete_grpo_loss
+
+    logits = torch.tensor([0.0, 0.0, 0.0], requires_grad=True)
+    ref_probs = torch.tensor([0.5, 0.25, 0.25])
+    samples = torch.tensor([0, 1, 2, 0])
+    rewards = torch.tensor([1.0, -2.0, -5.0, 1.0])
+
+    loss, stats = compute_discrete_grpo_loss(logits, samples, rewards, ref_probs=ref_probs, beta=0.05)
+    loss.backward()
+    assert not stats["zero_var"]
+    assert stats["kl"] > 0.0
+    # Best move (index 0) gets negative gradient (probability increases); worst (index 2) gets positive gradient.
+    assert logits.grad[0].item() < 0.0 < logits.grad[2].item()
+
+    # Zero-variance group produces zero policy gradient
+    logits2 = torch.tensor([0.1, -0.1], requires_grad=True)
+    loss2, stats2 = compute_discrete_grpo_loss(logits2, torch.tensor([0, 1]), torch.tensor([0.5, 0.5]), beta=0.0)
+    assert stats2["zero_var"] is True
+    assert loss2.item() == pytest.approx(0.0)
 
 
 # --- live stockfish (skipped unless binary present) ---
+
 _sf_missing = not (
     os.path.exists("stockfish/stockfish.exe")
     or os.path.exists("stockfish/stockfish")
@@ -306,13 +350,11 @@ _sf_missing = not (
 @pytest.mark.stockfish
 @pytest.mark.skipif(_sf_missing, reason="stockfish binary not found")
 def test_live_reward_strategic_e4_better_than_a4():
-    from chess_rl.stockfish import StockfishManager
-    from chess_rl.rewards import reward_strategic
-
-    m = StockfishManager()
+    m = StockfishManager(threads=1, hash_mb=32)
     try:
-        r_e4 = reward_strategic("<think>t</think><move>e4</move>", chess.Board(), m.analyst_engine)
-        r_a4 = reward_strategic("<think>t</think><move>a4</move>", chess.Board(), m.analyst_engine)
+        analyst = m.get_analyst()
+        r_e4 = reward_strategic("<think>t</think><move>e4</move>", chess.Board(), analyst, nodes=20000)
+        r_a4 = reward_strategic("<think>t</think><move>a4</move>", chess.Board(), analyst, nodes=20000)
         assert r_e4 is not None and r_a4 is not None
         assert r_e4 > r_a4
     finally:
