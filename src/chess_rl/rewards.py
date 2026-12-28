@@ -174,6 +174,9 @@ def evaluate_move_delta(
         raise RuntimeError("Stockfish analyst engine is None; initialize StockfishManager.get_analyst() first.")
 
     if cache is not None:
+        all_deltas = cache.get_all_move_deltas(board.fen())
+        if all_deltas is not None and move.uci() in all_deltas:
+            return all_deltas[move.uci()]
         best_score = cache.get_pre_score(board, analyst, nodes=nodes, time_limit=time_limit)
         model_score = cache.get_post_score(board, move, analyst, nodes=nodes, time_limit=time_limit)
     else:
