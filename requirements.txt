@@ -1,11 +1,10 @@
+# Core CPU / environment / test dependencies.
+# For Colab A100 GPU dependencies (Unsloth, Kev, transformers>=5.17, trl>=0.28),
+# see Cell 1 of notebooks/colab_a100.ipynb.
 python-chess>=1.11
-torch>=2.1
-transformers>=4.45
-trl>=0.16
-peft
-bitsandbytes
-wandb
+pyyaml>=6.0
 pydantic>=2.0
-pyyaml
-datasets
-pytest
+datasets>=3.0
+huggingface-hub>=0.25
+wandb>=0.18
+pytest>=8.0
