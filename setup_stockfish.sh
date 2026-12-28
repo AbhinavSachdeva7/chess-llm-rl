@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# setup_stockfish.sh — Download and extract Stockfish binary
+# setup_stockfish.sh — Download and verify Stockfish 18 binary
 set -euo pipefail
 
 STOCKFISH_DIR="./stockfish"
@@ -11,55 +11,72 @@ if [[ "$OS" == "Linux" ]]; then
     FILENAME="stockfish-ubuntu-x86-64-avx2.tar"
     URL="https://github.com/official-stockfish/Stockfish/releases/download/sf_18/${FILENAME}"
     DEST="$STOCKFISH_DIR/$FILENAME"
+    BIN="$STOCKFISH_DIR/stockfish"
 
-    if [[ -f "$STOCKFISH_DIR/stockfish" ]]; then
-        echo "Stockfish binary already exists at $STOCKFISH_DIR/stockfish — skipping download."
+    if [[ -x "$BIN" ]] && printf "uci\nquit\n" | "$BIN" 2>/dev/null | grep -q "uciok"; then
+        echo "Stockfish binary already verified at $BIN — skipping download."
         exit 0
     fi
 
-    echo "Downloading Stockfish for Linux..."
-    curl -L -o "$DEST" "$URL"
+    echo "Downloading Stockfish 18 for Linux..."
+    curl -fSL --retry 3 -o "$DEST" "$URL"
 
-    echo "Extracting..."
-    tar -xf "$DEST" -C "$STOCKFISH_DIR" --strip-components=1
+    TMP_EXTRACT="$STOCKFISH_DIR/_extract_tmp"
+    rm -rf "$TMP_EXTRACT"
+    mkdir -p "$TMP_EXTRACT"
+    tar -xf "$DEST" -C "$TMP_EXTRACT"
     rm -f "$DEST"
 
-    # Find binary and rename/move if needed
-    SF_BIN="$(find "$STOCKFISH_DIR" -name 'stockfish*' -type f | head -n1)"
-    if [[ "$SF_BIN" != "$STOCKFISH_DIR/stockfish" ]]; then
-        mv "$SF_BIN" "$STOCKFISH_DIR/stockfish"
+    SF_BIN="$(find "$TMP_EXTRACT" -name 'stockfish-ubuntu-x86-64-avx2' -type f | head -n1)"
+    if [[ -z "$SF_BIN" ]]; then
+        SF_BIN="$(find "$TMP_EXTRACT" -name 'stockfish*' -type f | head -n1)"
+    fi
+    if [[ -z "$SF_BIN" ]]; then
+        echo "ERROR: Could not locate extracted Stockfish binary." >&2
+        rm -rf "$TMP_EXTRACT"
+        exit 1
     fi
 
-    chmod +x "$STOCKFISH_DIR/stockfish"
-    echo "Stockfish installed at $STOCKFISH_DIR/stockfish"
+    mv -f "$SF_BIN" "$BIN"
+    rm -rf "$TMP_EXTRACT"
+    chmod +x "$BIN"
+
+    if ! printf "uci\nquit\n" | "$BIN" | grep -q "uciok"; then
+        echo "ERROR: Downloaded Stockfish binary failed UCI check." >&2
+        exit 1
+    fi
+    echo "Stockfish 18 verified at $BIN"
 
 elif [[ "$OS" == "Windows_NT" || "$OS" == "Windows" || "$OS" =~ MINGW || "$OS" =~ MSYS || "$OS" =~ CYGWIN ]]; then
     FILENAME="stockfish-windows-x86-64-avx2.zip"
     URL="https://github.com/official-stockfish/Stockfish/releases/download/sf_18/${FILENAME}"
     DEST="$STOCKFISH_DIR/$FILENAME"
+    BIN="$STOCKFISH_DIR/stockfish.exe"
 
-    if [[ -f "$STOCKFISH_DIR/stockfish.exe" ]]; then
-        echo "Stockfish binary already exists at $STOCKFISH_DIR/stockfish.exe — skipping download."
+    if [[ -f "$BIN" ]]; then
+        echo "Stockfish binary already exists at $BIN — skipping download."
         exit 0
     fi
 
-    echo "Downloading Stockfish for Windows..."
-    curl -L -o "$DEST" "$URL"
+    echo "Downloading Stockfish 18 for Windows..."
+    curl -fSL --retry 3 -o "$DEST" "$URL"
 
-    echo "Extracting..."
-    # Use PowerShell to unzip
-    powershell -NoProfile -Command "Expand-Archive -Path '${DEST}' -DestinationPath '${STOCKFISH_DIR}' -Force"
+    TMP_EXTRACT="$STOCKFISH_DIR/_extract_tmp"
+    rm -rf "$TMP_EXTRACT"
+    mkdir -p "$TMP_EXTRACT"
+    powershell -NoProfile -Command "Expand-Archive -Path '${DEST}' -DestinationPath '${TMP_EXTRACT}' -Force"
     rm -f "$DEST"
 
-    # Find the .exe and move it to the top-level stockfish dir
-    SF_EXE="$(find "$STOCKFISH_DIR" -name 'stockfish*.exe' -type f | head -n1)"
-    if [[ -n "$SF_EXE" && "$SF_EXE" != "$STOCKFISH_DIR/stockfish.exe" ]]; then
-        mv "$SF_EXE" "$STOCKFISH_DIR/stockfish.exe"
-        # Remove empty subdirectories left by extraction
-        find "$STOCKFISH_DIR" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} + 2>/dev/null || true
+    SF_EXE="$(find "$TMP_EXTRACT" -name 'stockfish*.exe' -type f | head -n1)"
+    if [[ -z "$SF_EXE" ]]; then
+        echo "ERROR: Could not locate extracted Stockfish .exe." >&2
+        rm -rf "$TMP_EXTRACT"
+        exit 1
     fi
 
-    echo "Stockfish installed at $STOCKFISH_DIR/stockfish.exe"
+    mv -f "$SF_EXE" "$BIN"
+    rm -rf "$TMP_EXTRACT"
+    echo "Stockfish 18 installed at $BIN"
 
 else
     echo "ERROR: Unsupported OS: $OS" >&2
