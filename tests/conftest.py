@@ -20,7 +20,16 @@ def mock_stockfish():
     def _play(board, time_limit=0.1, nodes=None):
         return next(iter(board.legal_moves))
 
+    def _play_batch(boards, time_limit=0.1, nodes=None):
+        return [_play(b) for b in boards]
+
+    def _score_all(fens, cache=None, nodes=None, time_limit=None):
+        import chess
+        return {fen: {mv.uci(): 0.0 for mv in chess.Board(fen).legal_moves} for fen in fens}
+
     m.play.side_effect = _play
+    m.play_batch.side_effect = _play_batch
+    m.score_all_moves_batch.side_effect = _score_all
     m.get_analyst.return_value = MagicMock()
     m.analyst_engine = m.get_analyst.return_value
     return m

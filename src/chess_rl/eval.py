@@ -78,6 +78,11 @@ class RandomLegalAgent:
             latency_s=time.perf_counter() - t0,
         )
 
+    def decide_batch(
+        self, boards: Sequence[chess.Board], pgns: Sequence[list[str]], arm: str
+    ) -> list[AgentDecision]:
+        return [self.decide(b, p, arm) for b, p in zip(boards, pgns, strict=True)]
+
 
 class MaterialGreedyAgent:
     """Control baseline: 1-ply decision rule maximizing immediate material balance (plus mate)."""
@@ -113,9 +118,14 @@ class MaterialGreedyAgent:
             latency_s=time.perf_counter() - t0,
         )
 
+    def decide_batch(
+        self, boards: Sequence[chess.Board], pgns: Sequence[list[str]], arm: str
+    ) -> list[AgentDecision]:
+        return [self.decide(b, p, arm) for b, p in zip(boards, pgns, strict=True)]
+
 
 class LLMChessAgent:
-    """Generative LLM wrapper (Qwen3, Gemma 4, etc.) using the exact training prompts."""
+    """Generative LLM wrapper (Qwen3, Gemma 4, etc.) using batched generation across waves."""
 
     model_type = "llm"
 
@@ -142,29 +152,34 @@ class LLMChessAgent:
         if hasattr(self.model, "eval"):
             self.model.eval()
 
-    def decide(self, board: chess.Board, pgn_san: list[str], arm: str) -> AgentDecision:
+    def decide_batch(
+        self, boards: Sequence[chess.Board], pgns: Sequence[list[str]], arm: str
+    ) -> list[AgentDecision]:
         import torch
 
+        if not boards:
+            return []
         t0 = time.perf_counter()
-        msgs = build_messages(
-            board,
-            pgn_san,
-            arm,
-            llm_color=(board.turn == chess.WHITE),
-            output_mode=self.output_mode,
-            pgn_max_tokens=self.pgn_max_tokens,
-        )
         prefill = "<move>" if self.use_prefill else None
-        prompt = apply_template(
-            self.tok,
-            msgs,
-            enable_thinking=self.enable_thinking,
-            prefill=prefill,
-        )
+        prompts = [
+            apply_template(
+                self.tok,
+                build_messages(
+                    bd, pgn, arm, llm_color=(bd.turn == chess.WHITE),
+                    output_mode=self.output_mode, pgn_max_tokens=self.pgn_max_tokens,
+                ),
+                enable_thinking=self.enable_thinking,
+                prefill=prefill,
+            )
+            for bd, pgn in zip(boards, pgns, strict=True)
+        ]
+
         inputs = self.text_tok(
-            prompt,
+            prompts,
             return_tensors="pt",
+            padding=True,
             truncation=False,
+            padding_side="left",
         ).to(self.model.device)
         prompt_len = inputs["input_ids"].shape[1]
 
@@ -185,34 +200,51 @@ class LLMChessAgent:
             with torch.inference_mode():
                 out = self.model.generate(**inputs, **gen_kwargs)
 
-        gen_ids = out[0][prompt_len:]
-        n_gen = int(gen_ids.shape[0])
+        elapsed_each = (time.perf_counter() - t0) / len(boards)
         eos_id = self.text_tok.eos_token_id
-        decoded = self.text_tok.decode(gen_ids, skip_special_tokens=True)
-        raw = (prefill + decoded) if prefill else decoded
-        raw = raw.strip()
-        close_idx = raw.lower().find("</move>")
-        if close_idx != -1:
-            raw = raw[: close_idx + len("</move>")]
-
-        hit_stop = close_idx != -1 or (eos_id is not None and n_gen > 0 and int(gen_ids[-1]) == int(eos_id))
-        truncated = (n_gen >= self.max_new_tokens) and not hit_stop
-
+        pad_id = self.text_tok.pad_token_id
         req_think = self.output_mode == "think_move"
-        fmt_ok = reward_format(raw, require_think=req_think, board=board) > 0
-        mv = parse_legal_move(raw, board, require_canonical_san=False)
-        canon = parse_legal_move(raw, board, require_canonical_san=True) is not None
 
-        return AgentDecision(
-            move=mv,
-            raw_text=raw,
-            legal=mv is not None,
-            format_ok=fmt_ok,
-            canonical_san=canon,
-            truncated=truncated,
-            latency_s=time.perf_counter() - t0,
-            generated_tokens=n_gen,
-        )
+        decisions: list[AgentDecision] = []
+        for idx, board in enumerate(boards):
+            gen_ids = out[idx][prompt_len:]
+            if pad_id is not None:
+                non_pad = (gen_ids != pad_id).nonzero(as_tuple=True)[0]
+                n_gen = int(non_pad[-1].item()) + 1 if len(non_pad) > 0 else 0
+            else:
+                n_gen = int(gen_ids.shape[0])
+
+            decoded = self.text_tok.decode(gen_ids[:n_gen], skip_special_tokens=True)
+            raw = (prefill + decoded) if prefill else decoded
+            raw = raw.strip()
+            close_idx = raw.lower().find("</move>")
+            if close_idx != -1:
+                raw = raw[: close_idx + len("</move>")]
+
+            hit_stop = close_idx != -1 or (
+                eos_id is not None and n_gen > 0 and int(gen_ids[n_gen - 1].item()) == int(eos_id)
+            )
+            truncated = (n_gen >= self.max_new_tokens) and not hit_stop
+
+            fmt_ok = reward_format(raw, require_think=req_think, board=board) > 0
+            mv = parse_legal_move(raw, board, require_canonical_san=False)
+            canon = parse_legal_move(raw, board, require_canonical_san=True) is not None
+            decisions.append(
+                AgentDecision(
+                    move=mv,
+                    raw_text=raw,
+                    legal=mv is not None,
+                    format_ok=fmt_ok,
+                    canonical_san=canon,
+                    truncated=truncated,
+                    latency_s=elapsed_each,
+                    generated_tokens=n_gen,
+                )
+            )
+        return decisions
+
+    def decide(self, board: chess.Board, pgn_san: list[str], arm: str) -> AgentDecision:
+        return self.decide_batch([board], [pgn_san], arm)[0]
 
 
 class KevDecisionAgent:
@@ -224,27 +256,39 @@ class KevDecisionAgent:
         self.policy = policy_wrapper
         self.name = name
 
-    def decide(self, board: chess.Board, pgn_san: list[str], arm: str) -> AgentDecision:
-        mv, meta = self.policy.select_move(
-            board,
-            pgn_san,
+    def decide_batch(
+        self, boards: Sequence[chess.Board], pgns: Sequence[list[str]], arm: str
+    ) -> list[AgentDecision]:
+        if not boards:
+            return []
+        chosen = self.policy.select_moves_batch(
+            boards,
+            pgns,
             arm=arm,
-            llm_color=(board.turn == chess.WHITE),
+            llm_colors=[b.turn == chess.WHITE for b in boards],
             greedy=True,
         )
-        san = board.san(mv) if mv else ""
-        return AgentDecision(
-            move=mv,
-            raw_text=f"<move>{san}</move>" if san else "",
-            legal=mv is not None,
-            format_ok=mv is not None,
-            canonical_san=mv is not None,
-            truncated=False,
-            latency_s=float(meta.get("latency_s", 0.0)),
-            generated_tokens=0,
-            entropy=meta.get("entropy"),
-            top1_prob=meta.get("top1_prob"),
-        )
+        out: list[AgentDecision] = []
+        for board, (mv, _, meta) in zip(boards, chosen, strict=True):
+            san = board.san(mv) if mv else ""
+            out.append(
+                AgentDecision(
+                    move=mv,
+                    raw_text=f"<move>{san}</move>" if san else "",
+                    legal=mv is not None,
+                    format_ok=mv is not None,
+                    canonical_san=mv is not None,
+                    truncated=False,
+                    latency_s=float(meta.get("latency_s", 0.0)),
+                    generated_tokens=0,
+                    entropy=meta.get("entropy"),
+                    top1_prob=meta.get("top1_prob"),
+                )
+            )
+        return out
+
+    def decide(self, board: chess.Board, pgn_san: list[str], arm: str) -> AgentDecision:
+        return self.decide_batch([board], [pgn_san], arm)[0]
 
 
 def _peak_vram_gb() -> Optional[float]:
@@ -258,29 +302,38 @@ def _peak_vram_gb() -> Optional[float]:
     return None
 
 
+def _call_decide_batch(
+    agent: ChessAgent, boards: Sequence[chess.Board], pgns: Sequence[list[str]], arm: str
+) -> list[AgentDecision]:
+    if hasattr(agent, "decide_batch"):
+        return agent.decide_batch(boards, pgns, arm)
+    return [agent.decide(b, p, arm) for b, p in zip(boards, pgns, strict=True)]
+
+
 def evaluate_complete_games(
     agent: ChessAgent,
     stockfish: StockfishManager,
     arm: str = "fen_pgn",
     elos: Sequence[int] = (400, 600, 800),
     games_per_tier: int = 10,
+    wave_size: Optional[int] = None,
     max_plies: int = 160,
     opponent_nodes: Optional[int] = 10_000,
     opponent_time: Optional[float] = 0.05,
-    analyst_nodes: Optional[int] = 50_000,
+    analyst_nodes: Optional[int] = 150_000,
     analyst_time: Optional[float] = None,
     compute_acpl: bool = True,
     cache: Optional[PositionAnalysisCache] = None,
     seed: int = 42,
     jsonl_path: Optional[str | Path] = None,
 ) -> dict:
-    """Play color-balanced complete games across Stockfish tiers using training prompts.
+    """Play color-balanced complete games in parallel waves across Stockfish tiers.
 
-    Evaluates every legal agent move with fixed-node Stockfish when `compute_acpl=True`.
+    Batches GPU inference across active games and evaluates in-game ACPL via parallel MultiPV.
     """
     rng = random.Random(seed)
-    analyst = stockfish.get_analyst() if compute_acpl else None
     cache = cache if cache is not None else PositionAnalysisCache()
+    eff_wave = games_per_tier if wave_size is None else max(1, int(wave_size))
 
     try:
         import torch
@@ -312,25 +365,63 @@ def evaluate_complete_games(
         tier_lengths: list[int] = []
         tier_latencies: list[float] = []
 
-        for game_idx in range(games_per_tier):
-            llm_color = chess.WHITE if (game_idx % 2 == 0) else chess.BLACK
-            cfg = {
-                "training": {"arm": arm},
-                "game": {"max_moves": max_plies},
-                "stockfish": {"opponent_time": opponent_time, "opponent_nodes": opponent_nodes},
-            }
-            env = ChessEnvironment(cfg, stockfish, tokenizer=None)
-            env.reset(llm_color=llm_color)
+        # Track (env, meta) across waves so ACPL scoring runs in one parallel MultiPV sweep.
+        tier_finished: list[dict] = []
 
-            had_illegal = False
-            game_cpls: list[float] = []
-            game_turns = game_legal = game_fallback = game_format = 0
+        for wave_start in range(0, games_per_tier, eff_wave):
+            count = min(eff_wave, games_per_tier - wave_start)
+            slots = []
+            for offset in range(count):
+                g_idx = wave_start + offset
+                llm_color = chess.WHITE if (g_idx % 2 == 0) else chess.BLACK
+                cfg = {
+                    "training": {"arm": arm},
+                    "game": {"max_moves": max_plies},
+                    "stockfish": {"opponent_time": opponent_time, "opponent_nodes": opponent_nodes},
+                }
+                env = ChessEnvironment(cfg, stockfish, tokenizer=None)
+                env.reset(llm_color=llm_color)
+                slots.append({
+                    "game_idx": g_idx,
+                    "color": llm_color,
+                    "env": env,
+                    "had_illegal": False,
+                    "turns": 0,
+                    "legal": 0,
+                    "fallback": 0,
+                    "format_ok": 0,
+                    "legal_moves_log": [],  # list of (fen, uci) for batched ACPL
+                })
 
-            while not env.is_game_over():
-                if env.is_llm_turn():
-                    board_before = env.board.copy(stack=False)
-                    dec = agent.decide(env.board, env.pgn_san, arm=arm)
-                    game_turns += 1
+            while any(not s["env"].is_game_over() for s in slots):
+                sf_slots = [s for s in slots if not s["env"].is_game_over() and not s["env"].is_llm_turn()]
+                if sf_slots:
+                    if hasattr(stockfish, "play_batch"):
+                        mvs = stockfish.play_batch(
+                            [s["env"].board for s in sf_slots],
+                            time_limit=opponent_time,
+                            nodes=opponent_nodes,
+                        )
+                        for s, mv in zip(sf_slots, mvs, strict=True):
+                            s["env"].pgn_san.append(s["env"].board.san(mv))
+                            s["env"].board.push(mv)
+                    else:
+                        for s in sf_slots:
+                            s["env"].apply_stockfish_move()
+
+                ag_slots = [s for s in slots if not s["env"].is_game_over() and s["env"].is_llm_turn()]
+                if not ag_slots:
+                    continue
+
+                decisions = _call_decide_batch(
+                    agent,
+                    [s["env"].board for s in ag_slots],
+                    [s["env"].pgn_san for s in ag_slots],
+                    arm=arm,
+                )
+                for s, dec in zip(ag_slots, decisions, strict=True):
+                    env = s["env"]
+                    s["turns"] += 1
                     tier_turns += 1
                     overall_turns += 1
                     tier_latencies.append(dec.latency_s)
@@ -340,7 +431,7 @@ def evaluate_complete_games(
                     if dec.top1_prob is not None:
                         overall_top1_probs.append(dec.top1_prob)
                     if dec.format_ok:
-                        game_format += 1
+                        s["format_ok"] += 1
                         tier_format += 1
                         overall_format += 1
                     if dec.truncated:
@@ -348,50 +439,71 @@ def evaluate_complete_games(
                         overall_truncated += 1
 
                     if dec.legal and dec.move is not None:
-                        if compute_acpl and analyst is not None:
-                            delta = evaluate_move_delta(
-                                dec.move,
-                                board_before,
-                                analyst,
-                                cache=cache,
-                                nodes=analyst_nodes,
-                                time_limit=analyst_time,
-                            )
-                            cpl = round(-delta * 100.0, 2)
-                            game_cpls.append(cpl)
-                            tier_cpls.append(cpl)
-                            overall_cpls.append(cpl)
-                            if cpl <= 1e-6:
-                                tier_best += 1
-                                overall_best += 1
-                            if cpl < 10.0:
-                                tier_near_best += 1
-                                overall_near_best += 1
-                            if cpl >= 100.0:
-                                tier_mistakes += 1
-                                overall_mistakes += 1
-                            if cpl >= 300.0:
-                                tier_blunders += 1
-                                overall_blunders += 1
-
+                        if compute_acpl:
+                            s["legal_moves_log"].append((env.board.fen(), dec.move.uci()))
                         env.apply_decision_move(dec.move)
-                        game_legal += 1
+                        s["legal"] += 1
                         tier_legal += 1
                         overall_legal += 1
                     else:
-                        had_illegal = True
-                        game_fallback += 1
+                        s["had_illegal"] = True
+                        s["fallback"] += 1
                         tier_fallback += 1
                         overall_fallback += 1
-                        if not env.apply_random_fallback(rng=rng):
-                            break
-                else:
-                    env.apply_stockfish_move()
+                        env.apply_random_fallback(rng=rng)
+
+            tier_finished.extend(slots)
+
+        # Batch-score all legal moves played in this tier across parallel MultiPV Stockfish workers.
+        mpv_map: dict[str, dict[str, float]] = {}
+        fallback_analyst = None
+        if compute_acpl:
+            all_fens = [fen for s in tier_finished for fen, _ in s["legal_moves_log"]]
+            if all_fens and hasattr(stockfish, "score_all_moves_batch"):
+                mpv_map = stockfish.score_all_moves_batch(
+                    all_fens, cache=cache, nodes=analyst_nodes, time_limit=analyst_time
+                )
+            elif all_fens:
+                fallback_analyst = stockfish.get_analyst()
+
+        for s in tier_finished:
+            env = s["env"]
+            game_cpls: list[float] = []
+            if compute_acpl:
+                for fen, uci in s["legal_moves_log"]:
+                    fen_deltas = mpv_map.get(fen)
+                    if fen_deltas is not None and uci in fen_deltas:
+                        delta = fen_deltas[uci]
+                    else:
+                        bd = chess.Board(fen)
+                        delta = evaluate_move_delta(
+                            chess.Move.from_uci(uci),
+                            bd,
+                            fallback_analyst or stockfish.get_analyst(),
+                            cache=cache,
+                            nodes=analyst_nodes,
+                            time_limit=analyst_time,
+                        )
+                    cpl = round(-delta * 100.0, 2)
+                    game_cpls.append(cpl)
+                    tier_cpls.append(cpl)
+                    overall_cpls.append(cpl)
+                    if cpl <= 1e-6:
+                        tier_best += 1
+                        overall_best += 1
+                    if cpl < 10.0:
+                        tier_near_best += 1
+                        overall_near_best += 1
+                    if cpl >= 100.0:
+                        tier_mistakes += 1
+                        overall_mistakes += 1
+                    if cpl >= 300.0:
+                        tier_blunders += 1
+                        overall_blunders += 1
 
             res = env.get_result()
-            strict_res = "loss" if had_illegal else res
+            strict_res = "loss" if s["had_illegal"] else res
             tier_lengths.append(len(env.pgn_san))
-
             if res == "win":
                 wins += 1
                 overall_wins += 1
@@ -414,21 +526,21 @@ def evaluate_complete_games(
 
             all_game_records.append(
                 {
-                    "game_id": f"{label}_g{game_idx:03d}",
+                    "game_id": f"{label}_g{s['game_idx']:03d}",
                     "agent": agent.name,
                     "arm": arm,
                     "elo_key": elo,
                     "difficulty_label": label,
-                    "color": "white" if llm_color == chess.WHITE else "black",
+                    "color": "white" if s["color"] == chess.WHITE else "black",
                     "result": res,
                     "strict_result": strict_res,
                     "score": {"win": 1.0, "draw": 0.5, "loss": 0.0}[res],
                     "strict_score": {"win": 1.0, "draw": 0.5, "loss": 0.0}[strict_res],
                     "plies": len(env.pgn_san),
-                    "agent_turns": game_turns,
-                    "legal_turns": game_legal,
-                    "fallback_turns": game_fallback,
-                    "format_ok_turns": game_format,
+                    "agent_turns": s["turns"],
+                    "legal_turns": s["legal"],
+                    "fallback_turns": s["fallback"],
+                    "format_ok_turns": s["format_ok"],
                     "game_acpl": round(statistics.mean(game_cpls), 2) if game_cpls else None,
                     "pgn_san": list(env.pgn_san),
                 }

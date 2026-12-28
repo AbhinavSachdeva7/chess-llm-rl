@@ -339,6 +339,39 @@ def test_kev_discrete_grpo_loss_gradients_and_kl():
     assert loss2.item() == pytest.approx(0.0)
 
 
+def test_kev_exact_expected_rl_loss_and_batch_scoring():
+    torch = pytest.importorskip("torch")
+    from chess_rl.kev_rl import KevPolicyWrapper, compute_exact_expected_rl_loss
+
+    logits = torch.tensor([0.0, 0.0, 0.0], requires_grad=True)
+    all_rewards = torch.tensor([1.0, -1.0, -5.0])
+    ref_probs = torch.tensor([0.5, 0.25, 0.25])
+
+    loss, stats = compute_exact_expected_rl_loss(logits, all_rewards, ref_probs=ref_probs, beta=0.05)
+    loss.backward()
+    assert not stats["zero_var"]
+    assert stats["kl"] > 0.0
+    assert logits.grad[0].item() < 0.0 < logits.grad[2].item()
+
+    # Verify length-sorted batched scoring preserves original order
+    class DummyModel:
+        def eval(self): pass
+        def parameters(self): return iter([torch.zeros(1)])
+        def encode(self, tok, rec, **kw):
+            return {"ids": list(range(len(rec["state"]))), "k": len(rec["questions"][0]["options"])}
+        def forward_batch(self, encs):
+            return [[torch.arange(e["k"], dtype=torch.float32)] for e in encs]
+
+    policy = KevPolicyWrapper(tok=None, model=DummyModel())
+    b1 = chess.Board()
+    b2 = chess.Board()
+    b2.push_san("e4")
+    chosen = policy.select_moves_batch([b1, b2], [[], ["e4"]], arm="fen_pgn", llm_colors=[True, False], greedy=True)
+    assert len(chosen) == 2
+    assert chosen[0][0] in b1.legal_moves
+    assert chosen[1][0] in b2.legal_moves
+
+
 # --- live stockfish (skipped unless binary present) ---
 
 _sf_missing = not (
@@ -350,12 +383,25 @@ _sf_missing = not (
 @pytest.mark.stockfish
 @pytest.mark.skipif(_sf_missing, reason="stockfish binary not found")
 def test_live_reward_strategic_e4_better_than_a4():
-    m = StockfishManager(threads=1, hash_mb=32)
+    m = StockfishManager(threads=1, hash_mb=32, num_workers=4)
     try:
         analyst = m.get_analyst()
         r_e4 = reward_strategic("<think>t</think><move>e4</move>", chess.Board(), analyst, nodes=20000)
         r_a4 = reward_strategic("<think>t</think><move>a4</move>", chess.Board(), analyst, nodes=20000)
         assert r_e4 is not None and r_a4 is not None
         assert r_e4 > r_a4
+
+        # Verify parallel MultiPV batch scoring & parallel opponent play_batch
+        b1 = chess.Board()
+        b2 = chess.Board()
+        b2.push_san("e4")
+        cache = PositionAnalysisCache()
+        mpv = m.score_all_moves_batch([b1.fen(), b2.fen()], cache=cache, nodes=30000)
+        assert len(mpv[b1.fen()]) == len(list(b1.legal_moves))
+        assert len(mpv[b2.fen()]) == len(list(b2.legal_moves))
+        assert mpv[b1.fen()]["e2e4"] > mpv[b1.fen()]["a2a4"]
+
+        moves = m.play_batch([b1, b2], nodes=5000)
+        assert len(moves) == 2 and moves[0] in b1.legal_moves and moves[1] in b2.legal_moves
     finally:
         m.close()
