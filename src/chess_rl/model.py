@@ -50,6 +50,10 @@ def load_model(
     dtype = torch.bfloat16 if torch.cuda.is_available() and torch.cuda.is_bf16_supported() else None
 
     if is_gemma:
+        # Gemma 4 triggers extra Dynamo guards in Unsloth; raise limit per official recipe:
+        # https://github.com/unslothai/notebooks/blob/main/nb/Gemma4_(E4B)-Text.ipynb
+        if hasattr(torch, "_dynamo"):
+            torch._dynamo.config.recompile_limit = max(64, getattr(torch._dynamo.config, "recompile_limit", 8))
         from unsloth import FastModel
 
         model, tok = FastModel.from_pretrained(

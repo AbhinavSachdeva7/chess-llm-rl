@@ -383,6 +383,21 @@ def test_kev_exact_expected_rl_loss_and_batch_scoring():
     assert chosen[1][0] in b2.legal_moves
 
 
+def test_setup_gpu_env_constraints_and_torchcodec(tmp_path):
+    sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
+    import setup_gpu_env as sge
+
+    assert sge.strip_local_version("2.10.0+cu128") == "2.10.0"
+    assert sge.torchcodec_spec_for_torch("2.8.0+cu128") == "torchcodec==0.7.*"
+    assert sge.torchcodec_spec_for_torch("2.10.0+cu128") == "torchcodec==0.10.*"
+    assert sge.torchcodec_spec_for_torch("2.11.0+cu128") == "torchcodec>=0.11.0,<0.12.0"
+
+    cfile = tmp_path / "constraints.txt"
+    pinned = sge.write_host_constraints(cfile, packages=("pytest", "nonexistent_pkg_xyz"))
+    assert "pytest" in pinned and "nonexistent_pkg_xyz" not in pinned
+    assert f"pytest=={pinned['pytest']}" in cfile.read_text(encoding="utf-8")
+
+
 # --- live stockfish (skipped unless binary present) ---
 
 _sf_missing = not (
