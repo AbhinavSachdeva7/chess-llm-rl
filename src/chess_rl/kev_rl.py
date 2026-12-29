@@ -565,9 +565,23 @@ def train_kev_iteration(
     if state["games_seen"] // every > start // every or state["games_seen"] == target:
         path = _save_kev_checkpoint(policy, optimizer, scheduler, cfg, curriculum, state)
         state["last_checkpoint"] = str(path)
+    from .stockfish import difficulty_label
+
+    avg_stats = {k: v / len(records) for k, v in totals.items()}
+    games_per_hr = (len(results) / max(1e-6, t_total)) * 3600.0
+    vram_gb = (torch.cuda.max_memory_allocated() / 1e9) if torch.cuda.is_available() else 0.0
+    print(
+        f"[kev | {state['games_seen']}/{target} games | {difficulty_label(elo)}] "
+        f"W/D/L={results.count('win')}/{results.count('draw')}/{results.count('loss')} "
+        f"rew={avg_stats.get('reward_mean', 0.0):+.3f} kl={avg_stats.get('kl', 0.0):.4f} "
+        f"ent={avg_stats.get('entropy', 0.0):.2f} | "
+        f"{games_per_hr:.0f} g/hr (col={t_collect:.1f}s sf={t_sf:.1f}s gpu={t_gpu:.1f}s) "
+        f"vram={vram_gb:.1f}GB",
+        flush=True,
+    )
     if wb is not None:
         wb.log({
-            **{f"kev/{k}": v / len(records) for k, v in totals.items()},
+            **{f"kev/{k}": v for k, v in avg_stats.items()},
             "progress/games_seen": state["games_seen"],
             "progress/global_step": state["global_step"],
             "curriculum/elo": elo,
@@ -579,7 +593,7 @@ def train_kev_iteration(
             "perf/collect_s": t_collect,
             "perf/stockfish_s": t_sf,
             "perf/gpu_update_s": t_gpu,
-            "perf/games_per_hr": (len(results) / max(1e-6, t_total)) * 3600.0,
+            "perf/games_per_hr": games_per_hr,
             "stockfish/unique_fens": len(multipv_map),
         })
     return True
