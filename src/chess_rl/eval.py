@@ -151,6 +151,9 @@ class LLMChessAgent:
         self.pgn_max_tokens = pgn_max_tokens
         if hasattr(self.model, "eval"):
             self.model.eval()
+        gen_cfg = getattr(self.model, "generation_config", None)
+        if gen_cfg is not None and getattr(gen_cfg, "max_length", None) is not None:
+            gen_cfg.max_length = None
 
     def decide_batch(
         self, boards: Sequence[chess.Board], pgns: Sequence[list[str]], arm: str
@@ -569,6 +572,14 @@ def evaluate_complete_games(
             "avg_plies": round(statistics.mean(tier_lengths), 1) if tier_lengths else 0.0,
             "moves_per_sec": round(tier_turns / max(1e-6, sum(tier_latencies)), 2),
         }
+        acpl_val = tiers_summary[label]["acpl"]
+        acpl_str = f"{acpl_val:.1f}" if acpl_val is not None else "N/A"
+        print(
+            f"  [{agent.name} | {arm} | {label}] score={tiers_summary[label]['score']:.2f} "
+            f"strict={tiers_summary[label]['strict_score']:.2f} "
+            f"legal={tiers_summary[label]['legality_rate']*100:.0f}% acpl={acpl_str}",
+            flush=True,
+        )
 
     if jsonl_path is not None:
         jp = Path(jsonl_path)

@@ -306,7 +306,20 @@ class StockfishManager:
             if cfg:
                 eng.configure(cfg)
 
+    @staticmethod
+    def _is_engine_alive(eng: Optional[chess.engine.SimpleEngine]) -> bool:
+        if eng is None or getattr(eng, "_shutdown", False):
+            return False
+        proto = getattr(eng, "protocol", None)
+        rc = getattr(proto, "returncode", None)
+        if rc is not None and hasattr(rc, "done"):
+            return not rc.done()
+        return True
+
     def _ensure_opponent(self) -> chess.engine.SimpleEngine:
+        if not self._is_engine_alive(self.opponent_engine):
+            self.opponent_engine = None
+            self._opponent_pool = [e for e in self._opponent_pool if self._is_engine_alive(e)]
         if self.opponent_engine is None:
             self.opponent_engine = chess.engine.SimpleEngine.popen_uci(str(self.path))
             self._configure_common(self.opponent_engine)
@@ -320,6 +333,9 @@ class StockfishManager:
         return self.opponent_engine
 
     def _ensure_analyst(self) -> chess.engine.SimpleEngine:
+        if not self._is_engine_alive(self.analyst_engine):
+            self.analyst_engine = None
+            self._analyst_pool = [e for e in self._analyst_pool if self._is_engine_alive(e)]
         if self.analyst_engine is None:
             self.analyst_engine = chess.engine.SimpleEngine.popen_uci(str(self.path))
             self._configure_full_strength(self.analyst_engine)
@@ -332,6 +348,7 @@ class StockfishManager:
 
     def _ensure_analyst_pool(self, needed: int) -> List[chess.engine.SimpleEngine]:
         target = max(1, min(self.num_workers, needed))
+        self._analyst_pool = [e for e in self._analyst_pool if self._is_engine_alive(e)]
         if not self._analyst_pool:
             self._analyst_pool.append(self._ensure_analyst())
         worker_hash = max(16, min(self.hash_mb, 32))
@@ -343,6 +360,7 @@ class StockfishManager:
 
     def _ensure_opponent_pool(self, needed: int) -> List[chess.engine.SimpleEngine]:
         target = max(1, min(self.num_workers, needed))
+        self._opponent_pool = [e for e in self._opponent_pool if self._is_engine_alive(e)]
         if not self._opponent_pool:
             self._opponent_pool.append(self._ensure_opponent())
         worker_hash = max(16, min(self.hash_mb, 32))
@@ -368,6 +386,7 @@ class StockfishManager:
         else:
             self._random_chance = 0.50
 
+        self._opponent_pool = [e for e in self._opponent_pool if self._is_engine_alive(e)]
         engines = self._opponent_pool if self._opponent_pool else [eng]
         for e in engines:
             self._apply_elo_to_engine(e, self.elo)
