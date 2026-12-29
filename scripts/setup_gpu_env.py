@@ -207,13 +207,14 @@ def install_all(repo_root: Path, skip_verify: bool = False) -> None:
     if shutil.which("unsloth"):
         _run(["unsloth", "install-kernels"], check=False)
 
-    # 4) Optional prebuilt-only causal-conv1d wheel (never compiles C++/NVCC from source).
-    rc = _run(
-        [sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", "causal-conv1d"],
-        check=False,
-    )
-    if rc != 0:
-        print("[info] No prebuilt causal-conv1d wheel on PyPI; flash-linear-attention Triton kernels remain active.")
+    # 4) Optional prebuilt-only causal-conv1d wheel if unsloth install-kernels didn't install it.
+    if installed_version("causal-conv1d") is None:
+        rc = _run(
+            [sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", "causal-conv1d"],
+            check=False,
+        )
+        if rc != 0:
+            print("[info] No prebuilt causal-conv1d wheel on PyPI; flash-linear-attention Triton kernels remain active.")
 
     # 5) Install Kev --no-deps so its pyproject pins (torch<2.9, numpy>=2.5.3, py>=3.12)
     # do not conflict with host PyTorch/Python; all real runtime deps are installed in step 1.
@@ -229,17 +230,25 @@ def install_all(repo_root: Path, skip_verify: bool = False) -> None:
     _run([sys.executable, "-m", "pip", "install", "-q", "-e", str(repo_root), "--no-deps"])
 
     if not skip_verify:
-        verify_environment(expected_torch=torch_before)
+        # Verify in a fresh subprocess so newly written editable .pth hooks are loaded.
+        _run([
+            sys.executable,
+            str(Path(__file__).resolve()),
+            "--verify-only",
+            "--expected-torch",
+            torch_before,
+        ])
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Install verified chess-llm-rl GPU dependencies.")
     ap.add_argument("--repo-root", default=".", help="Repository root containing setup.py")
     ap.add_argument("--verify-only", action="store_true", help="Only verify imports without installing")
+    ap.add_argument("--expected-torch", default=None, help="Verify host torch version remained unchanged")
     args = ap.parse_args()
 
     if args.verify_only:
-        verify_environment()
+        verify_environment(expected_torch=args.expected_torch)
     else:
         install_all(Path(args.repo_root).resolve())
 
