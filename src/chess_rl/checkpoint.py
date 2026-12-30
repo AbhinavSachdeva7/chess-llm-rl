@@ -91,6 +91,14 @@ def _stage(target: Path, write: Callable[[Path], None]) -> None:
             shutil.rmtree(tmp)
 
 
+def _resolve_hf_repo_id(api, hf_repo: str) -> str:
+    if "/" in hf_repo:
+        return hf_repo
+    who = api.whoami()
+    name = who.get("name") if isinstance(who, dict) else None
+    return f"{name}/{hf_repo}" if name else hf_repo
+
+
 def save_checkpoint_atomic(
     base_dir: str | Path,
     games_seen: int,
@@ -124,9 +132,10 @@ def save_checkpoint_atomic(
             from huggingface_hub import HfApi
 
             api = HfApi(token=hf_token)
-            api.create_repo(hf_repo, exist_ok=True, private=True)
-            api.upload_folder(repo_id=hf_repo, folder_path=str(target), path_in_repo=target.name)
-            log.info("Uploaded checkpoint to %s/%s", hf_repo, target.name)
+            repo_url = api.create_repo(hf_repo, exist_ok=True, private=True)
+            resolved_repo = getattr(repo_url, "repo_id", None) or _resolve_hf_repo_id(api, hf_repo)
+            api.upload_folder(repo_id=resolved_repo, folder_path=str(target), path_in_repo=target.name)
+            log.info("Uploaded checkpoint to %s/%s", resolved_repo, target.name)
         except Exception:
             log.exception("HF upload to %s failed. Local checkpoint saved at %s", hf_repo, target)
             if strict_upload:
@@ -159,8 +168,10 @@ def resolve_latest_checkpoint(
         from huggingface_hub import HfApi, snapshot_download
         from huggingface_hub.errors import RepositoryNotFoundError
 
+        api = HfApi(token=hf_token)
+        resolved_repo = _resolve_hf_repo_id(api, hf_repo)
         try:
-            files = HfApi(token=hf_token).list_repo_files(hf_repo)
+            files = api.list_repo_files(resolved_repo)
         except RepositoryNotFoundError as exc:
             # HF Hub also raises RepositoryNotFoundError on 401/403 for private repos:
             # https://huggingface.co/docs/huggingface_hub/package_reference/utilities#huggingface_hub.errors.RepositoryNotFoundError
@@ -178,7 +189,7 @@ def resolve_latest_checkpoint(
             root.mkdir(parents=True, exist_ok=True)
             latest = root / remote
             with tempfile.TemporaryDirectory(dir=root) as tmp:
-                snapshot_download(repo_id=hf_repo, token=hf_token, local_dir=tmp,
+                snapshot_download(repo_id=resolved_repo, token=hf_token, local_dir=tmp,
                                   allow_patterns=[f"{remote}/*"])
                 _publish(Path(tmp) / remote, latest)
     if latest is not None:

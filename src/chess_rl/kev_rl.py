@@ -107,9 +107,10 @@ def compute_exact_expected_rl_loss(
     if zero_var:
         pg = logits.sum() * 0.0
     else:
-        norm_rewards = (rewards - exp_reward) / (std + 1e-8)
-        # Differentiating -sum(pi * norm_r) equals exact policy gradient -sum(pi * A * grad log pi).
-        pg = -(probs * norm_rewards).sum()
+        # Dr. GRPO style: avoid dividing by tiny per-position std (prevents gradient blowup
+        # on quiet positions and peaky policies). https://arxiv.org/abs/2503.20783
+        adv = (rewards - exp_reward).clamp(-3.0, 3.0)
+        pg = -(probs * adv).sum()
 
     entropy = -(probs * log_probs).sum()
     kl = logits.sum() * 0.0
