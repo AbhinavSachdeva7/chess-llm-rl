@@ -11,9 +11,9 @@ kev:
   batch_size: 16
   eval_batch_size: 32                 # no-grad batch size for ref_probs
   gradient_accumulation_steps: 4
-  learning_rate: 5.0e-6
-  head_learning_rate: 1.5e-5
-  beta: 0.10                          # analytical KL penalty to frozen initial Kev
+  learning_rate: 3.0e-6
+  head_learning_rate: 1.0e-5
+  beta: 0.15                          # analytical KL penalty to frozen initial Kev
   entropy_coef: 0.02                  # exploration floor against policy collapse
   max_grad_norm: 1.0
   collection_temperature: 0.5         # light exploration without throwing games away
@@ -89,7 +89,7 @@ game:
 training:
   arm: fen_pgn                        # "fen_only" or "fen_pgn"
   games_per_iteration: 16
-  target_games: 180
+  target_games: 256
   checkpoint_every: 32
   seed: 42
 

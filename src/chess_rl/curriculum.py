@@ -21,14 +21,15 @@ class Curriculum:
         self._games_at_level = 0
 
     def record(self, result: str) -> None:
-        # result in {"win", "loss", "draw"}; only "win" counts for win_rate
+        # Standard chess scoring: win=1.0, draw=0.5, loss=0.0.
         self._results.append(result)
         self._games_at_level += 1
 
     def win_rate(self) -> float:
         if not self._results:
             return 0.0
-        return sum(1 for r in self._results if r == "win") / len(self._results)
+        pts = sum(1.0 if r == "win" else (0.5 if r == "draw" else 0.0) for r in self._results)
+        return pts / len(self._results)
 
     def should_advance(self) -> bool:
         return (

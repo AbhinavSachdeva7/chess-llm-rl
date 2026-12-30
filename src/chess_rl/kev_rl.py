@@ -694,6 +694,13 @@ def train_kev_main(
             saved = torch.load(Path(resume_from) / "trainer_state.pt", map_location="cpu", weights_only=True)
             optimizer.load_state_dict(saved["optimizer"])
             scheduler.load_state_dict(saved["scheduler"])
+            # Honor updated config LRs when resuming with retuned hyperparameters.
+            head_lr = float(kev.get("head_learning_rate", lr))
+            for group, new_lr in zip(optimizer.param_groups, (lr, head_lr)):
+                group["lr"] = new_lr
+                group["initial_lr"] = new_lr
+            if hasattr(scheduler, "base_lrs"):
+                scheduler.base_lrs = [lr, head_lr][: len(optimizer.param_groups)]
             random.setstate(saved["python_rng"])
             torch.set_rng_state(saved["torch_rng"])
             if saved["cuda_rng"] is not None and torch.cuda.is_available():
