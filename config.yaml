@@ -11,12 +11,15 @@ kev:
   batch_size: 16
   eval_batch_size: 32                 # no-grad batch size for ref_probs
   gradient_accumulation_steps: 4
-  learning_rate: 3.0e-6
-  head_learning_rate: 1.0e-5
-  beta: 0.15                          # analytical KL penalty to frozen initial Kev
-  entropy_coef: 0.02                  # exploration floor against policy collapse
+  learning_rate: 2.0e-6
+  head_learning_rate: 6.0e-6
+  lr_schedule: cosine                 # "cosine" or "constant"
+  min_lr_ratio: 0.1                   # decays smoothly to 10% of starting LR by target_games
+  beta: 0.05                          # KL penalty (looser in Stage 2 so policy can sharpen)
+  ref_anchor: resume                  # "base" (Stage 1) or "resume" (Stage 2 trust-region polish)
+  entropy_coef: 0.005                 # light exploration floor so top moves sharpen cleanly
   max_grad_norm: 1.0
-  collection_temperature: 0.5         # light exploration without throwing games away
+  collection_temperature: 0.3         # sharper training play to reach skill0 / winning endgames
   gradient_checkpointing: true
 
 # Multi-model pre-RL baseline comparison (complete games with exact training prompts)
@@ -89,7 +92,7 @@ game:
 training:
   arm: fen_pgn                        # "fen_only" or "fen_pgn"
   games_per_iteration: 16
-  target_games: 256
+  target_games: 512
   checkpoint_every: 32
   seed: 42
 

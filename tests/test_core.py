@@ -382,6 +382,13 @@ def test_kev_exact_expected_rl_loss_and_batch_scoring():
     assert chosen[0][0] in b1.legal_moves
     assert chosen[1][0] in b2.legal_moves
 
+    # Verify cosine LR schedule decays smoothly from 1.0 to min_lr_ratio across stage
+    from chess_rl.kev_rl import _cosine_lr_multiplier
+    assert _cosine_lr_multiplier(256, 256, 512, 0.1) == pytest.approx(1.0)
+    assert _cosine_lr_multiplier(384, 256, 512, 0.1) == pytest.approx(0.55)
+    assert _cosine_lr_multiplier(512, 256, 512, 0.1) == pytest.approx(0.1)
+    assert _cosine_lr_multiplier(600, 256, 512, 0.1) == pytest.approx(0.1)
+
 
 def test_setup_gpu_env_constraints_and_torchcodec(tmp_path):
     sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))

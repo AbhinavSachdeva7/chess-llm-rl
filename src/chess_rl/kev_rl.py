@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from dataclasses import replace
+import math
 import os
 from pathlib import Path
 import random
@@ -367,6 +368,36 @@ def collect_kev_experience(
     return records, all_metrics, all_results
 
 
+def _cosine_lr_multiplier(
+    games_seen: int,
+    stage_start: int,
+    stage_target: int | None,
+    min_lr_ratio: float = 0.1,
+) -> float:
+    """Smooth cosine decay from 1.0 at stage_start down to min_lr_ratio at stage_target."""
+    if stage_target is None or stage_target <= stage_start:
+        return 1.0
+    progress = min(1.0, max(0.0, (games_seen - stage_start) / (stage_target - stage_start)))
+    return float(min_lr_ratio) + 0.5 * (1.0 - float(min_lr_ratio)) * (1.0 + math.cos(math.pi * progress))
+
+
+def _apply_kev_lr(optimizer, kev: dict, games_seen: int, stage_start: int, stage_target: int | None) -> float:
+    """Update AdamW param-group LRs according to config schedule and return current LoRA LR."""
+    base_lr = float(kev.get("learning_rate", 2e-5))
+    head_lr = float(kev.get("head_learning_rate", base_lr))
+    schedule = str(kev.get("lr_schedule", "constant")).lower()
+    if schedule == "cosine":
+        mult = _cosine_lr_multiplier(
+            games_seen, stage_start, stage_target, float(kev.get("min_lr_ratio", 0.1))
+        )
+    else:
+        mult = 1.0
+    lrs = (base_lr * mult, head_lr * mult)
+    for group, val in zip(optimizer.param_groups, lrs):
+        group["lr"] = val
+    return lrs[0]
+
+
 def _save_kev_checkpoint(
     policy: KevPolicyWrapper, optimizer, scheduler, cfg: dict, curriculum: Curriculum, state: dict,
 ) -> Path:
@@ -390,7 +421,12 @@ def _save_kev_checkpoint(
         model_type="kev", model_name=cfg["kev"]["model_name"], arm=cfg["training"]["arm"],
         games_seen=state["games_seen"], global_step=state["global_step"],
         elo=curriculum.elo, window=list(curriculum._results), wandb_run_id=state.get("wandb_run_id"),
-        config_hash=compute_config_hash(cfg), extra={"games_at_level": curriculum._games_at_level},
+        config_hash=compute_config_hash(cfg),
+        extra={
+            "games_at_level": curriculum._games_at_level,
+            "lr_stage_start": state.get("lr_stage_start", 0),
+            "lr_stage_target": state.get("lr_stage_target"),
+        },
     )
     return save_checkpoint_atomic(
         cfg["paths"]["checkpoints"], state["games_seen"], write, metadata,
@@ -483,6 +519,9 @@ def train_kev_iteration(
     totals = Counter()
     steps = 0
 
+    stage_start = int(state.get("lr_stage_start", 0))
+    stage_target = state.get("lr_stage_target", target)
+    cur_lr = _apply_kev_lr(optimizer, kev, start, stage_start, stage_target)
     t_gpu0 = time.perf_counter()
     model.train()
     try:
@@ -492,7 +531,11 @@ def train_kev_iteration(
         for module in model.lm.modules():
             if isinstance(module, torch.nn.Dropout):
                 module.eval()
-        for offset in range(0, len(batches), accumulation):
+        n_groups = max(1, (len(batches) + accumulation - 1) // accumulation)
+        for group_idx, offset in enumerate(range(0, len(batches), accumulation)):
+            # Interpolate game progress smoothly across optimizer steps within the iteration.
+            interp_games = start + (len(results) * group_idx) / n_groups
+            cur_lr = _apply_kev_lr(optimizer, kev, interp_games, stage_start, stage_target)
             group = batches[offset : offset + accumulation]
             size = sum(map(len, group))
             optimizer.zero_grad(set_to_none=True)
@@ -575,7 +618,7 @@ def train_kev_iteration(
         f"[kev | {state['games_seen']}/{target} games | {difficulty_label(elo)}] "
         f"W/D/L={results.count('win')}/{results.count('draw')}/{results.count('loss')} "
         f"rew={avg_stats.get('reward_mean', 0.0):+.3f} kl={avg_stats.get('kl', 0.0):.4f} "
-        f"ent={avg_stats.get('entropy', 0.0):.2f} | "
+        f"ent={avg_stats.get('entropy', 0.0):.2f} lr={cur_lr:.2e} | "
         f"{games_per_hr:.0f} g/hr (col={t_collect:.1f}s sf={t_sf:.1f}s gpu={t_gpu:.1f}s) "
         f"vram={vram_gb:.1f}GB",
         flush=True,
@@ -583,6 +626,7 @@ def train_kev_iteration(
     if wb is not None:
         wb.log({
             **{f"kev/{k}": v for k, v in avg_stats.items()},
+            "kev/lr": cur_lr,
             "progress/games_seen": state["games_seen"],
             "progress/global_step": state["global_step"],
             "curriculum/elo": elo,
@@ -643,13 +687,19 @@ def train_kev_main(
         kev["model_name"], trainable=True, max_state=int(kev.get("max_state", 1024)),
         max_branch=int(kev.get("max_branch", 2048)),
     )
-    # Always freeze the original policy before loading any learned weights.
-    ref_state = policy.capture_ref_state() if float(kev.get("beta", 0.02)) > 0 else None
+    ref_anchor = str(kev.get("ref_anchor", "base")).lower()
+    if ref_anchor not in ("base", "resume"):
+        raise ValueError(f"Unknown kev.ref_anchor: {ref_anchor!r} (expected 'base' or 'resume')")
+    use_kl = float(kev.get("beta", 0.02)) > 0
+    # Anchor KL either to the untouched base Kev or to the resumed stage checkpoint.
+    ref_state = policy.capture_ref_state() if (use_kl and ref_anchor == "base") else None
     model = policy.model
     if resume_from:
         from kev.checkpoint import Checkpoint
 
         Checkpoint(str(resume_from)).warm_start(model, policy.meta)
+    if use_kl and ref_anchor == "resume":
+        ref_state = policy.capture_ref_state()
     if kev.get("gradient_checkpointing", False):
         # Frozen base + PEFT LoRA requires input grad hooks when gradient checkpointing is enabled:
         # https://huggingface.co/docs/peft/main/en/developer_guides/troubleshooting#gradient-checkpointing
@@ -669,10 +719,19 @@ def train_kev_main(
     for result in prior.get("window", []):
         curriculum.record(result)
     curriculum._games_at_level = prior.get("extra", {}).get("games_at_level", curriculum._games_at_level)
+    prior_extra = prior.get("extra", {})
+    games_seen0 = prior.get("games_seen", 0)
+    # Keep cosine progress on mid-stage crash resume; start fresh curve when target_games increases.
+    if prior_extra.get("lr_stage_target") == target and "lr_stage_start" in prior_extra:
+        lr_stage_start = int(prior_extra["lr_stage_start"])
+    else:
+        lr_stage_start = games_seen0
     state = {
-        "games_seen": prior.get("games_seen", 0), "global_step": prior.get("global_step", 0),
+        "games_seen": games_seen0, "global_step": prior.get("global_step", 0),
         "wandb_run_id": prior.get("wandb_run_id"),
         "last_checkpoint": str(resume_from) if resume_from else None,
+        "lr_stage_start": lr_stage_start,
+        "lr_stage_target": target,
     }
     sf = cfg.get("stockfish", {})
     stockfish = StockfishManager(
